@@ -2276,3 +2276,379 @@ jobs:
               val accent = Color.parseColor("#FF8A3D")
               val accent2 = Color.parseColor("#7C5CFF")
           }
+
+          fun Context.dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
+
+          fun fmtDur(ms: Long): String {
+              val s = ms / 1000
+              val h = s / 3600
+              val m = (s % 3600) / 60
+              val sec = s % 60
+              return if (h > 0) String.format("%d:%02d:%02d", h, m, sec) else String.format("%d:%02d", m, sec)
+          }
+
+          fun fmtMs(ms: Long): String = fmtDur(ms) + "." + ((ms % 1000) / 100)
+
+          fun Context.label(text: String, size: Float, color: Int = Pal.text, bold: Boolean = false): TextView {
+              val t = TextView(this)
+              t.text = text
+              t.textSize = size
+              t.setTextColor(color)
+              if (bold) t.setTypeface(t.typeface, Typeface.BOLD)
+              return t
+          }
+
+          class CardBox(val card: MaterialCardView, val body: LinearLayout)
+
+          /** A rounded dark card with a title (and optional explanation) at the top. */
+          fun Context.card(title: String, subtitle: String? = null): CardBox {
+              val body = LinearLayout(this)
+              body.orientation = LinearLayout.VERTICAL
+              body.setPadding(dp(20), dp(18), dp(20), dp(18))
+
+              val c = MaterialCardView(this)
+              c.setRadius(dp(22).toFloat())
+              c.setCardBackgroundColor(Pal.card)
+              c.setCardElevation(0f)
+              c.setStrokeColor(Pal.stroke)
+              c.setStrokeWidth(dp(1))
+              val lp = LinearLayout.LayoutParams(
+                  ViewGroup.LayoutParams.MATCH_PARENT,
+                  ViewGroup.LayoutParams.WRAP_CONTENT
+              )
+              lp.bottomMargin = dp(14)
+              c.layoutParams = lp
+              c.addView(body)
+
+              body.addView(label(title, 19f, Pal.text, true))
+              if (subtitle != null) {
+                  val s = label(subtitle, 13f, Pal.sub)
+                  s.setPadding(0, dp(4), 0, dp(10))
+                  body.addView(s)
+              }
+              return CardBox(c, body)
+          }
+
+          /** A smaller rounded block inside a card (one bulb, one saved track). */
+          fun Context.tile(): LinearLayout {
+              val t = LinearLayout(this)
+              t.orientation = LinearLayout.VERTICAL
+              t.setPadding(dp(16), dp(12), dp(16), dp(12))
+              val bg = GradientDrawable()
+              bg.setColor(Pal.tile)
+              bg.cornerRadius = dp(16).toFloat()
+              t.background = bg
+              val lp = LinearLayout.LayoutParams(
+                  ViewGroup.LayoutParams.MATCH_PARENT,
+                  ViewGroup.LayoutParams.WRAP_CONTENT
+              )
+              lp.topMargin = dp(10)
+              t.layoutParams = lp
+              return t
+          }
+
+          fun Context.btn(text: String, primary: Boolean = true, onClick: () -> Unit): MaterialButton {
+              val b = if (primary) {
+                  MaterialButton(this)
+              } else {
+                  MaterialButton(this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle)
+              }
+              b.text = text
+              b.setCornerRadius(dp(14))
+              b.setOnClickListener { onClick() }
+              return b
+          }
+
+          fun Context.space(h: Int): View {
+              val v = View(this)
+              v.layoutParams = LinearLayout.LayoutParams(1, dp(h))
+              return v
+          }
+
+          /** Puts the given views side by side with equal widths. */
+          fun Context.row(vararg views: View): LinearLayout {
+              val r = LinearLayout(this)
+              r.orientation = LinearLayout.HORIZONTAL
+              for ((i, v) in views.withIndex()) {
+                  val lp = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                  if (i > 0) lp.marginStart = dp(8)
+                  r.addView(v, lp)
+              }
+              return r
+          }
+
+          fun Context.page(vararg views: View): LinearLayout {
+              val p = LinearLayout(this)
+              p.orientation = LinearLayout.VERTICAL
+              for (v in views) p.addView(v)
+              return p
+          }
+
+          /** A titled slider with its current value on the right. Whole numbers only. */
+          fun Context.sliderRow(
+              title: String,
+              from: Int,
+              to: Int,
+              initial: Int,
+              fmt: (Int) -> String,
+              onChange: (Int) -> Unit
+          ): LinearLayout {
+              val head = label(title, 15f, Pal.text)
+              val valueLabel = label(fmt(initial), 15f, Pal.accent, true)
+
+              val top = LinearLayout(this)
+              top.orientation = LinearLayout.HORIZONTAL
+              top.addView(head, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+              top.addView(valueLabel)
+
+              val slider = Slider(this)
+              slider.valueFrom = from.toFloat()
+              slider.valueTo = to.toFloat()
+              slider.stepSize = 1f
+              slider.value = initial.coerceIn(from, to).toFloat()
+              slider.addOnChangeListener { _, v, fromUser ->
+                  valueLabel.text = fmt(v.toInt())
+                  if (fromUser) onChange(v.toInt())
+              }
+
+              val box = LinearLayout(this)
+              box.orientation = LinearLayout.VERTICAL
+              box.setPadding(0, dp(8), 0, dp(2))
+              box.addView(top)
+              box.addView(slider)
+              return box
+          }
+          EOF
+
+          cat > app/src/main/java/com/example/wizsync/Wiz.kt <<'EOF'
+          package com.example.wizsync
+
+          import android.content.Context
+          import android.os.SystemClock
+          import org.json.JSONObject
+          import java.net.DatagramPacket
+          import java.net.DatagramSocket
+          import java.net.InetAddress
+          import java.net.SocketTimeoutException
+
+          data class Bulb(
+              val ip: String,
+              val mac: String,
+              val model: String,
+              val fw: String,
+              val on: Boolean?,
+              val rssi: Int?
+          ) {
+              // Stable id used to remember which bulbs are switched off for sync.
+              val key: String get() = mac.ifEmpty { ip }
+          }
+
+          object Wiz {
+              const val PORT = 38899
+
+              @Volatile
+              private var cache: List<Bulb> = emptyList()
+
+              @Volatile
+              private var cacheAt = 0L
+
+              /** Bulbs found recently (so services can start instantly), or null if the list is old or empty. */
+              fun known(maxAgeMs: Long): List<Bulb>? {
+                  val c = cache
+                  return if (c.isNotEmpty() && SystemClock.elapsedRealtime() - cacheAt < maxAgeMs) c else null
+              }
+
+              // If auto-discovery misses a bulb, add its IP here, e.g. listOf("192.168.1.50", "192.168.1.51")
+              val manualIps = listOf<String>()
+
+              /** Finds every WiZ bulb on the Wi-Fi and asks each one for its details. Blocks for a few seconds. */
+              fun discover(waitMs: Long = 2500): List<Bulb> {
+                  val ips = linkedSetOf<String>()
+                  val s = DatagramSocket()
+                  try {
+                      s.broadcast = true
+                      s.soTimeout = 400
+                      val msg =
+                          """{"method":"registration","params":{"phoneMac":"AAAAAAAAAAAA","register":false,"phoneIp":"1.2.3.4","id":"1"}}"""
+                              .toByteArray()
+                      try {
+                          val bc = InetAddress.getByName("255.255.255.255")
+                          repeat(3) { s.send(DatagramPacket(msg, msg.size, bc, PORT)) }
+                      } catch (e: Exception) {
+                      }
+                      val end = SystemClock.uptimeMillis() + waitMs
+                      val buf = ByteArray(2048)
+                      while (SystemClock.uptimeMillis() < end) {
+                          try {
+                              val p = DatagramPacket(buf, buf.size)
+                              s.receive(p)
+                              val ip = p.address.hostAddress
+                              if (ip != null) ips.add(ip)
+                          } catch (e: SocketTimeoutException) {
+                          } catch (e: Exception) {
+                              break
+                          }
+                      }
+                  } catch (e: Exception) {
+                  } finally {
+                      s.close()
+                  }
+                  ips.addAll(manualIps)
+                  val result = ips.map { details(it) }
+                      .sortedBy { it.ip.substringAfterLast('.').toIntOrNull() ?: 0 }
+                  cache = result
+                  cacheAt = SystemClock.elapsedRealtime()
+                  return result
+              }
+
+              private fun details(ip: String): Bulb {
+                  val cfg = ask(ip, "getSystemConfig")
+                  val pilot = ask(ip, "getPilot")
+                  val mac = cfg?.optString("mac").orEmpty()
+                      .ifEmpty { pilot?.optString("mac").orEmpty() }
+                      .lowercase()
+                  return Bulb(
+                      ip = ip,
+                      mac = mac,
+                      model = cfg?.optString("moduleName").orEmpty(),
+                      fw = cfg?.optString("fwVersion").orEmpty(),
+                      on = if (pilot != null && pilot.has("state")) pilot.optBoolean("state") else null,
+                      rssi = if (pilot != null && pilot.has("rssi")) pilot.optInt("rssi") else null
+                  )
+              }
+
+              private fun ask(ip: String, method: String): JSONObject? {
+                  val s = DatagramSocket()
+                  try {
+                      s.soTimeout = 600
+                      val addr = InetAddress.getByName(ip)
+                      val msg = """{"method":"$method","params":{}}""".toByteArray()
+                      val buf = ByteArray(2048)
+                      for (attempt in 1..2) {
+                          s.send(DatagramPacket(msg, msg.size, addr, PORT))
+                          try {
+                              val p = DatagramPacket(buf, buf.size)
+                              s.receive(p)
+                              return JSONObject(String(p.data, 0, p.length)).optJSONObject("result")
+                          } catch (e: SocketTimeoutException) {
+                          }
+                      }
+                  } catch (e: Exception) {
+                  } finally {
+                      s.close()
+                  }
+                  return null
+              }
+
+              /** Flashes one bulb so you can tell which physical bulb it is. endOn = state to leave it in. */
+              fun blink(ip: String, endOn: Boolean) {
+                  val s = DatagramSocket()
+                  try {
+                      val addr = InetAddress.getByName(ip)
+                      val first = !endOn
+                      repeat(3) {
+                          for (state in listOf(first, !first)) {
+                              val m = """{"method":"setPilot","params":{"state":$state}}""".toByteArray()
+                              s.send(DatagramPacket(m, m.size, addr, PORT))
+                              Thread.sleep(350)
+                          }
+                      }
+                  } catch (e: Exception) {
+                  } finally {
+                      s.close()
+                  }
+              }
+
+              // ---- which bulbs are switched off for sync (saved on the device) ----
+
+              fun disabled(ctx: Context): Set<String> =
+                  ctx.getSharedPreferences("wiz", Context.MODE_PRIVATE).getStringSet("off", null) ?: emptySet()
+
+              fun setEnabled(ctx: Context, key: String, enabled: Boolean) {
+                  val set = HashSet(disabled(ctx))
+                  if (enabled) set.remove(key) else set.add(key)
+                  ctx.getSharedPreferences("wiz", Context.MODE_PRIVATE).edit().putStringSet("off", set).apply()
+              }
+          }
+          EOF
+
+          cat > app/src/main/res/drawable/banner.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+              <item>
+                  <shape android:shape="rectangle">
+                      <gradient android:startColor="#7C5CFF" android:endColor="#FF8A3D" android:angle="315" />
+                  </shape>
+              </item>
+              <item android:width="84dp" android:height="84dp" android:gravity="center">
+                  <shape android:shape="oval">
+                      <solid android:color="#55FFFFFF" />
+                  </shape>
+              </item>
+              <item android:width="48dp" android:height="48dp" android:gravity="center">
+                  <shape android:shape="oval">
+                      <solid android:color="#FFFFFF" />
+                  </shape>
+              </item>
+          </layer-list>
+          EOF
+
+          cat > app/src/main/res/drawable/ic_bg.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
+              <gradient android:startColor="#7C5CFF" android:endColor="#FF8A3D" android:angle="315" />
+          </shape>
+          EOF
+
+          cat > app/src/main/res/drawable/ic_fg.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+              <item android:width="62dp" android:height="62dp" android:gravity="center">
+                  <shape android:shape="oval">
+                      <solid android:color="#55FFFFFF" />
+                  </shape>
+              </item>
+              <item android:width="36dp" android:height="36dp" android:gravity="center">
+                  <shape android:shape="oval">
+                      <solid android:color="#FFFFFF" />
+                  </shape>
+              </item>
+          </layer-list>
+          EOF
+
+          cat > app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+              <background android:drawable="@drawable/ic_bg" />
+              <foreground android:drawable="@drawable/ic_fg" />
+          </adaptive-icon>
+          EOF
+
+          cat > app/src/main/res/values/themes.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <style name="Theme.WizSync" parent="Theme.Material3.Dark.NoActionBar">
+                  <item name="colorPrimary">#FF8A3D</item>
+                  <item name="colorOnPrimary">#1B1100</item>
+                  <item name="colorSecondary">#7C5CFF</item>
+                  <item name="colorSurface">#171B30</item>
+                  <item name="colorSurfaceVariant">#20254A</item>
+                  <item name="colorOutline">#3A4066</item>
+                  <item name="android:windowBackground">#0E1020</item>
+                  <item name="android:statusBarColor">#0E1020</item>
+                  <item name="android:navigationBarColor">#0E1020</item>
+              </style>
+          </resources>
+          EOF
+
+      - name: Build APK
+        run: gradle assembleDebug --no-daemon
+
+      - name: Publish APK as a release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          cp app/build/outputs/apk/debug/app-debug.apk wiz-sync.apk
+          gh release delete apk --yes --cleanup-tag || true
+          gh release create apk wiz-sync.apk --target "$GITHUB_SHA" --title "WiZ Sync" --notes "Debug build of the WiZ screen-sync app" --latest
