@@ -1,0 +1,2710 @@
+name: Build WiZ Sync APK
+
+on:
+  push:
+    branches: ['**']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Write project files
+        run: |
+          mkdir -p app app/src/main app/src/main/java/com/example/wizsync app/src/main/res/drawable app/src/main/res/mipmap-anydpi-v26 app/src/main/res/values
+
+          cat > settings.gradle.kts <<'EOF'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "WizSync"
+          include(":app")
+          EOF
+
+          cat > build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          EOF
+
+          cat > gradle.properties <<'EOF'
+          android.useAndroidX=true
+          org.gradle.jvmargs=-Xmx2g
+          EOF
+
+          cat > app/build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+
+          android {
+              namespace = "com.example.wizsync"
+              compileSdk = 34
+
+              defaultConfig {
+                  applicationId = "com.example.wizsync"
+                  minSdk = 26
+                  targetSdk = 34
+                  versionCode = 6
+                  versionName = "4.2"
+              }
+
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions {
+                  jvmTarget = "17"
+              }
+          }
+
+          dependencies {
+              implementation("androidx.appcompat:appcompat:1.6.1")
+              implementation("com.google.android.material:material:1.11.0")
+          }
+          EOF
+
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <uses-permission android:name="android.permission.INTERNET" />
+              <uses-permission android:name="android.permission.WAKE_LOCK" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
+              <uses-feature android:name="android.software.leanback" android:required="false" />
+              <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
+
+              <application
+                  android:label="WiZ Sync"
+                  android:icon="@mipmap/ic_launcher"
+                  android:banner="@drawable/banner"
+                  android:theme="@style/Theme.WizSync">
+
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                          <category android:name="android.intent.category.LEANBACK_LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+
+                  <service
+                      android:name=".SyncService"
+                      android:exported="false"
+                      android:foregroundServiceType="mediaProjection" />
+
+                  <service
+                      android:name=".AnalyzeService"
+                      android:exported="false"
+                      android:foregroundServiceType="dataSync" />
+
+                  <service
+                      android:name=".PlayService"
+                      android:exported="false"
+                      android:foregroundServiceType="mediaPlayback" />
+              </application>
+          </manifest>
+          EOF
+
+          cat > app/src/main/java/com/example/wizsync/AnalyzeService.kt <<'EOF'
+          package com.example.wizsync
+
+          import android.app.Service
+          import android.content.Context
+          import android.content.Intent
+          import android.content.pm.ServiceInfo
+          import android.os.IBinder
+          import android.os.PowerManager
+          import android.os.SystemClock
+
+          /** Reads a video file in the background and saves its color track. */
+          class AnalyzeService : Service() {
+
+              override fun onBind(i: Intent?): IBinder? = null
+
+              override fun onStartCommand(i: Intent?, flags: Int, startId: Int): Int {
+                  if (i == null || Jobs.running) {
+                      stopSelf()
+                      return START_NOT_STICKY
+                  }
+                  val uri = i.data
+                  if (uri == null) {
+                      stopSelf()
+                      return START_NOT_STICKY
+                  }
+                  val name = i.getStringExtra("name") ?: "Video"
+                  val interval = i.getIntExtra("interval", 500)
+
+                  Notif.startFg(this, 2, "Analyzing $name", ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+                  Jobs.running = true
+                  Jobs.cancel = false
+                  Jobs.progress = 0f
+                  Jobs.title = name
+                  Jobs.message = ""
+                  Jobs.startedAt = SystemClock.elapsedRealtime()
+
+                  Thread {
+                      val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+                      val wl = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "wizsync:analyze")
+                      wl.acquire(6 * 60 * 60 * 1000L)
+                      var lastNote = 0L
+                      try {
+                          val detect = Look.get(this, Look.K_DETECT) == 1
+                          val sens = Look.get(this, Look.K_SENS)
+                          val r = Analyzer.run(this, uri, interval, detect, sens) { p ->
+                              Jobs.progress = p
+                              val now = SystemClock.elapsedRealtime()
+                              if (now - lastNote > 3000) {
+                                  lastNote = now
+                                  Notif.update(this, 2, "Analyzing $name: ${(p * 100).toInt()}%")
+                              }
+                          }
+                          if (r != null) {
+                              val id = Tracks.save(this, name, interval, r.durationMs, r.data)
+                              if (r.cues.isNotEmpty()) Tracks.saveCues(this, id, r.cues)
+                              Jobs.libraryVersion++
+                              Jobs.message = "Saved \"$name\"." +
+                                  (if (detect) " Found ${r.cues.size} lightning/blast moment(s). Review them under Effects and cues." else "") +
+                                  " Open Saved tracks below to use it."
+                          } else if (Jobs.cancel) {
+                              Jobs.message = "Analysis cancelled."
+                          } else {
+                              Jobs.message = "This video can't be analyzed (HDR / 10-bit and some formats aren't supported yet)."
+                          }
+                      } catch (e: Exception) {
+                          Jobs.message = "Could not analyze this video: ${e.message}"
+                      } finally {
+                          try {
+                              wl.release()
+                          } catch (e: Exception) {
+                          }
+                          Jobs.running = false
+                          stopSelf()
+                      }
+                  }.start()
+                  return START_NOT_STICKY
+              }
+          }
+          EOF
+
+          cat > app/src/main/java/com/example/wizsync/Analyzer.kt <<'EOF'
+          package com.example.wizsync
+
+          import android.content.Context
+          import android.graphics.Color
+          import android.graphics.ImageFormat
+          import android.media.Image
+          import android.media.MediaCodec
+          import android.media.MediaCodecInfo
+          import android.media.MediaExtractor
+          import android.media.MediaFormat
+          import android.net.Uri
+          import java.io.ByteArrayOutputStream
+
+          /** Spots short bright flashes (lightning, explosions) in a stream of per-frame brightness values. */
+          class FlashDetector(sens: Int) {
+              // How much brighter than the usual level a frame must be (in brightness units). Higher sensitivity = smaller.
+              private val minRise = 75f - 0.5f * sens.coerceIn(1, 100)
+              private var base = -1f
+              private var pending = false
+              private var pStart = 0L
+              private var pBase = 0f
+              private var pPeak = 0f
+              private var pr = 0f
+              private var pg = 0f
+              private var pb = 0f
+              private var lastEnd = -10_000_000L
+              val cues = ArrayList<Cue>()
+
+              fun feed(ptsUs: Long, y: Float, r: Float, g: Float, b: Float) {
+                  if (base < 0f) {
+                      base = y
+                      return
+                  }
+                  if (!pending) {
+                      if (y - base >= minRise && y >= base * 1.8f + 8f && ptsUs - lastEnd > 1_500_000L) {
+                          pending = true
+                          pStart = ptsUs
+                          pBase = base
+                          pPeak = y
+                          pr = r
+                          pg = g
+                          pb = b
+                      } else {
+                          base += (y - base) * 0.04f
+                      }
+                  } else {
+                      if (y > pPeak) {
+                          pPeak = y
+                          pr = r
+                          pg = g
+                          pb = b
+                      }
+                      val dur = ptsUs - pStart
+                      if (y <= pBase + 0.4f * (pPeak - pBase)) {
+                          // The picture fell back to normal quickly: that was a flash, not a scene change.
+                          if (dur <= 800_000L) cues.add(Cue(pStart / 1000L, kindOf(), true))
+                          pending = false
+                          lastEnd = ptsUs
+                          base = pBase
+                      } else if (dur > 800_000L) {
+                          // It stayed bright: a cut or a lighting change, not a flash.
+                          pending = false
+                          lastEnd = ptsUs
+                          base = y
+                      }
+                  }
+              }
+
+              // White or blue flashes are lightning, warm ones are explosions.
+              private fun kindOf(): Int {
+                  val hsv = FloatArray(3)
+                  Color.RGBToHSV(
+                      pr.toInt().coerceIn(0, 255),
+                      pg.toInt().coerceIn(0, 255),
+                      pb.toInt().coerceIn(0, 255),
+                      hsv
+                  )
+                  val warm = hsv[1] >= 0.30f && (hsv[0] < 70f || hsv[0] > 340f)
+                  return if (warm) Fx.BLAST else Fx.LIGHTNING
+              }
+          }
+
+          /** Reads sample points out of one decoded frame. */
+          private class Px(img: Image) {
+              private val crop = img.cropRect
+              val cw = crop.width()
+              val ch = crop.height()
+              private val pY = img.planes[0]
+              private val pU = img.planes[1]
+              private val pV = img.planes[2]
+              private val bY = pY.buffer
+              private val bU = pU.buffer
+              private val bV = pV.buffer
+
+              /** Reads grid point (i, j) of a gx by gy grid. out = [luma, r, g, b]. */
+              fun read(i: Int, j: Int, gx: Int, gy: Int, out: IntArray) {
+                  val y = crop.top + (j * ch + ch / 2) / gy
+                  val x = crop.left + (i * cw + cw / 2) / gx
+                  val yy = bY.get(minOf(y * pY.rowStride + x * pY.pixelStride, bY.limit() - 1)).toInt() and 0xFF
+                  val uu = bU.get(minOf((y / 2) * pU.rowStride + (x / 2) * pU.pixelStride, bU.limit() - 1)).toInt() and 0xFF
+                  val vv = bV.get(minOf((y / 2) * pV.rowStride + (x / 2) * pV.pixelStride, bV.limit() - 1)).toInt() and 0xFF
+                  val c = 1.164f * (yy - 16)
+                  val d = uu - 128
+                  val e = vv - 128
+                  out[0] = yy
+                  out[1] = (c + 1.793f * e).toInt().coerceIn(0, 255)
+                  out[2] = (c - 0.213f * d - 0.533f * e).toInt().coerceIn(0, 255)
+                  out[3] = (c + 2.112f * d).toInt().coerceIn(0, 255)
+              }
+          }
+
+          /** Decodes a video file from start to end and records its scene color every few hundred milliseconds. */
+          object Analyzer {
+              class Result(val data: ByteArray, val durationMs: Long, val cues: List<Cue>)
+
+              fun run(
+                  ctx: Context,
+                  uri: Uri,
+                  intervalMs: Int,
+                  detect: Boolean,
+                  sens: Int,
+                  onProgress: (Float) -> Unit
+              ): Result? {
+                  val ex = MediaExtractor()
+                  var codec: MediaCodec? = null
+                  try {
+                      ex.setDataSource(ctx, uri, null)
+                      var vi = -1
+                      for (i in 0 until ex.trackCount) {
+                          val m = ex.getTrackFormat(i).getString(MediaFormat.KEY_MIME)
+                          if (m != null && m.startsWith("video/")) {
+                              vi = i
+                              break
+                          }
+                      }
+                      if (vi < 0) return null
+                      ex.selectTrack(vi)
+                      val fmt = ex.getTrackFormat(vi)
+                      val mime = fmt.getString(MediaFormat.KEY_MIME) ?: return null
+                      val durUs = if (fmt.containsKey(MediaFormat.KEY_DURATION)) fmt.getLong(MediaFormat.KEY_DURATION) else 0L
+                      fmt.setInteger(
+                          MediaFormat.KEY_COLOR_FORMAT,
+                          MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible
+                      )
+
+                      val c = MediaCodec.createDecoderByType(mime)
+                      codec = c
+                      c.configure(fmt, null, null, 0)
+                      c.start()
+
+                      val info = MediaCodec.BufferInfo()
+                      val intervalUs = intervalMs * 1000L
+                      val acc = Accum()
+                      val det = FlashDetector(sens)
+                      val tmp = IntArray(4)
+                      val out = ByteArrayOutputStream()
+                      var nextUs = 0L
+                      var inDone = false
+                      var outDone = false
+                      var failed = false
+                      var idle = 0
+
+                      while (!outDone && !Jobs.cancel) {
+                          if (!inDone) {
+                              val ii = c.dequeueInputBuffer(10_000)
+                              if (ii >= 0) {
+                                  val buf = c.getInputBuffer(ii)
+                                  val n = if (buf != null) ex.readSampleData(buf, 0) else -1
+                                  if (n < 0) {
+                                      c.queueInputBuffer(ii, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                                      inDone = true
+                                  } else {
+                                      c.queueInputBuffer(ii, 0, n, ex.sampleTime, 0)
+                                      ex.advance()
+                                  }
+                              }
+                          }
+
+                          val oi = c.dequeueOutputBuffer(info, 10_000)
+                          if (oi >= 0) {
+                              idle = 0
+                              val pts = info.presentationTimeUs
+                              val sampleDue = pts >= nextUs
+                              if (info.size > 0 && (detect || sampleDue)) {
+                                  val img = c.getOutputImage(oi)
+                                  if (img == null || img.format != ImageFormat.YUV_420_888) {
+                                      failed = true
+                                      outDone = true
+                                  } else {
+                                      val px = Px(img)
+                                      if (px.cw > 0 && px.ch > 0) {
+                                          if (detect) {
+                                              // Every frame: average brightness and color on a small grid.
+                                              var sy = 0f
+                                              var sr = 0f
+                                              var sg = 0f
+                                              var sb = 0f
+                                              for (j in 0 until 18) {
+                                                  for (i in 0 until 32) {
+                                                      px.read(i, j, 32, 18, tmp)
+                                                      sy += tmp[0]
+                                                      sr += tmp[1]
+                                                      sg += tmp[2]
+                                                      sb += tmp[3]
+                                                  }
+                                              }
+                                              val n = 576f
+                                              det.feed(pts, sy / n, sr / n, sg / n, sb / n)
+                                          }
+                                          if (sampleDue) {
+                                              // Once per slot: the scene color, on a finer grid.
+                                              acc.reset()
+                                              for (j in 0 until 36) {
+                                                  for (i in 0 until 64) {
+                                                      px.read(i, j, 64, 36, tmp)
+                                                      acc.add(tmp[1], tmp[2], tmp[3])
+                                                  }
+                                              }
+                                              val s = acc.result()
+                                              // One slot per interval; a frame covers every slot up to its own time.
+                                              while (nextUs <= pts) {
+                                                  out.write(s[0])
+                                                  out.write(s[1])
+                                                  out.write(s[2])
+                                                  out.write(s[3])
+                                                  nextUs += intervalUs
+                                              }
+                                              if (durUs > 0) {
+                                                  onProgress((pts.toFloat() / durUs).coerceIn(0f, 1f))
+                                              }
+                                          }
+                                      }
+                                  }
+                                  if (img != null) img.close()
+                              }
+                              c.releaseOutputBuffer(oi, false)
+                              if ((info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) outDone = true
+                          } else if (inDone) {
+                              idle++
+                              if (idle > 500) outDone = true
+                          }
+                      }
+
+                      if (Jobs.cancel || failed || out.size() == 0) return null
+                      val dMs = maxOf(durUs / 1000, (out.size() / 4).toLong() * intervalMs)
+                      return Result(out.toByteArray(), dMs, det.cues)
+                  } finally {
+                      try {
+                          codec?.stop()
+                      } catch (e: Exception) {
+                      }
+                      try {
+                          codec?.release()
+                      } catch (e: Exception) {
+                      }
+                      ex.release()
+                  }
+              }
+          }
+          EOF
+
+          cat > app/src/main/java/com/example/wizsync/Effects.kt <<'EOF'
+          package com.example.wizsync
+
+          import android.content.Context
+          import android.os.SystemClock
+          import java.util.concurrent.Executors
+
+          /** One light effect placed at a moment of a movie. */
+          class Cue(val ms: Long, val kind: Int, val auto: Boolean)
+
+          /** The effects the app can play, and the little "scripts" that make them. */
+          object Fx {
+              const val LIGHTNING = 1
+              const val BLAST = 2
+              const val ALARM = 3
+              const val FIRE = 4
+              const val HEART = 5
+              const val MARVEL = 6
+              const val SC_FIREPLACE = 11
+              const val SC_PARTY = 12
+              const val SC_OCEAN = 13
+
+              /** Packed 0xRRGGBB, or W for the bulb's cool white LEDs (brightest, best for flashes). */
+              const val W = -1
+
+              /** Hot warm-white flash (explosions). With "max flash power" it also drives the warm white LED. */
+              const val WW = -2
+
+              val all = listOf(LIGHTNING, BLAST, ALARM, FIRE, HEART, MARVEL, SC_FIREPLACE, SC_PARTY, SC_OCEAN)
+
+              fun name(k: Int): String = when (k) {
+                  LIGHTNING -> "\u26A1 Lightning"
+                  BLAST -> "\uD83D\uDCA5 Blast"
+                  ALARM -> "\uD83D\uDEA8 Alarm"
+                  FIRE -> "\uD83D\uDD25 Fire flicker"
+                  HEART -> "\uD83D\uDC93 Heartbeat"
+                  MARVEL -> "Marvel intro (red)"
+                  SC_FIREPLACE -> "Fireplace (WiZ scene)"
+                  SC_PARTY -> "Party (WiZ scene)"
+                  SC_OCEAN -> "Ocean (WiZ scene)"
+                  else -> "Effect"
+              }
+
+              /** One moment of an effect. Even-numbered bulbs show a, odd-numbered bulbs show b. */
+              class Step(
+                  val ms: Int,
+                  val a: Int,
+                  val da: Int,
+                  val b: Int = a,
+                  val db: Int = da,
+                  val scene: Int = 0
+              )
+
+              /** How early (ms) an effect starts so its flash lands on the cue: network delay plus any dark lead-in. */
+              fun leadMs(kind: Int): Int = if (kind == LIGHTNING) 170 else 80
+
+              private fun rgb(r: Int, g: Int, b: Int): Int = (r shl 16) or (g shl 8) or b
+
+              private fun rnd(n: Int): Int = (Math.random() * n).toInt()
+
+              fun script(kind: Int, gentle: Boolean): List<Step> {
+                  when (kind) {
+                      LIGHTNING -> {
+                          // The white LEDs are by far the brightest part of the bulb, so every flash and the
+                          // afterglow are plain white. The gaps stay almost dark for contrast.
+                          val dark = rgb(8, 8, 12)
+                          // A 9W bulb is not very bright, so the effect is built on contrast and on two bulbs:
+                          // 1) a short dark lead-in makes the strike look much brighter,
+                          // 2) the strikes use the white LEDs at full power,
+                          // 3) bulb 1 and bulb 2 take turns, so the room "flickers" instead of just blinking.
+                          // Bulb 1 = first color in each step, bulb 2 = second color (one bulb just uses the first).
+                          return if (gentle) {
+                              // at most two soft flashes per second
+                              listOf(
+                                  Step(100, dark, 10),
+                                  Step(130, W, 80),
+                                  Step(380, W, 40),
+                                  Step(260, W, 22),
+                                  Step(130, W, 55),
+                                  Step(400, W, 20)
+                              )
+                          } else {
+                              listOf(
+                                  Step(80, dark, 10),
+                                  Step(80, W, 100),
+                                  Step(70, dark, 10, W, 35),
+                                  Step(110, W, 100, W, 60),
+                                  Step(60, dark, 10),
+                                  Step(70, W, 55, W, 100),
+                                  Step(150, W, 45),
+                                  Step(200, W, 22)
+                              )
+                          }
+                      }
+                      BLAST -> return listOf(
+                          Step(90, WW, 100),
+                          Step(120, rgb(255, 150, 30), 100),
+                          Step(200, rgb(255, 90, 10), 85),
+                          Step(300, rgb(210, 45, 5), 60),
+                          Step(400, rgb(130, 20, 0), 40)
+                      )
+                      ALARM -> {
+                          val red = rgb(255, 0, 0)
+                          val blue = rgb(0, 40, 255)
+                          val out = ArrayList<Step>()
+                          for (i in 0 until 6) {
+                              if (i % 2 == 0) out.add(Step(350, red, 100, blue, 100)) else out.add(Step(350, blue, 100, red, 100))
+                          }
+                          return out
+                      }
+                      FIRE -> {
+                          val pal = intArrayOf(rgb(255, 100, 10), rgb(255, 140, 20), rgb(255, 60, 0), rgb(230, 80, 5))
+                          val out = ArrayList<Step>()
+                          var total = 0
+                          while (total < 2800) {
+                              val ms = if (gentle) 260 + rnd(200) else 90 + rnd(130)
+                              out.add(Step(ms, pal[rnd(pal.size)], 55 + rnd(45)))
+                              total += ms
+                          }
+                          return out
+                      }
+                      HEART -> {
+                          val red = rgb(255, 15, 25)
+                          val one = listOf(
+                              Step(130, red, 100), Step(110, red, 30),
+                              Step(130, red, 90), Step(520, rgb(120, 5, 10), 20)
+                          )
+                          return one + one
+                      }
+                      MARVEL -> {
+                          // Marvel Studios red intro: comic pages flipping faster and faster, a build-up,
+                          // a dark beat, the white logo flash, then the red logo glow fading out.
+                          // The two bulbs flip against each other during the page flips.
+                          val red = rgb(237, 29, 36)
+                          val deep = rgb(110, 6, 10)
+                          val page = rgb(255, 235, 200)
+                          val out = ArrayList<Step>()
+                          if (gentle) {
+                              for (i in 0 until 6) {
+                                  val on = i % 2 == 0
+                                  out.add(
+                                      Step(
+                                          330,
+                                          if (on) red else deep, if (on) 70 else 35,
+                                          if (on) deep else red, if (on) 35 else 70
+                                      )
+                                  )
+                              }
+                              out.add(Step(300, red, 55))
+                              out.add(Step(300, red, 75))
+                              out.add(Step(300, red, 100))
+                              out.add(Step(200, W, 80))
+                              out.add(Step(900, red, 100))
+                              out.add(Step(700, red, 70))
+                              out.add(Step(900, red, 40))
+                              out.add(Step(900, deep, 20))
+                          } else {
+                              val flips = intArrayOf(260, 220, 190, 160, 140, 120, 105, 95, 90, 85, 80, 80)
+                              for ((i, ms) in flips.withIndex()) {
+                                  val odd = i % 2 == 1
+                                  out.add(
+                                      Step(
+                                          ms,
+                                          if (odd) page else red, if (odd) 55 else 100,
+                                          if (odd) red else page, if (odd) 100 else 55
+                                      )
+                                  )
+                              }
+                              for (d in intArrayOf(45, 60, 75, 90, 100)) out.add(Step(130, red, d))
+                              out.add(Step(120, deep, 10))
+                              out.add(Step(160, W, 100))
+                              out.add(Step(300, red, 100, red, 85))
+                              out.add(Step(300, red, 85, red, 100))
+                              out.add(Step(300, red, 100))
+                              out.add(Step(600, red, 70))
+                              out.add(Step(800, red, 45))
+                              out.add(Step(900, deep, 25))
+                          }
+                          return out
+                      }
+                      SC_FIREPLACE -> return listOf(Step(ms = 6000, a = W, da = 100, scene = 5))
+                      SC_PARTY -> return listOf(Step(ms = 6000, a = W, da = 100, scene = 4))
+                      SC_OCEAN -> return listOf(Step(ms = 6000, a = W, da = 100, scene = 1))
+                  }
+                  return emptyList()
+              }
+
+              fun json(color: Int, dim: Int, p: LookParams, boost: Boolean): String {
+                  val d = dim.coerceIn(10, 100)
+                  if (color == W) {
+                      return if (boost) {
+                          // Every LED at full power (red, green, blue, cool white and warm white): the brightest white the bulb can make.
+                          """{"method":"setPilot","params":{"state":true,"r":255,"g":255,"b":255,"c":255,"w":255,"dimming":$d}}"""
+                      } else {
+                          """{"method":"setPilot","params":{"state":true,"temp":6500,"dimming":$d}}"""
+                      }
+                  }
+                  if (color == WW) {
+                      return if (boost) {
+                          """{"method":"setPilot","params":{"state":true,"r":255,"g":190,"b":90,"c":0,"w":255,"dimming":$d}}"""
+                      } else {
+                          """{"method":"setPilot","params":{"state":true,"r":255,"g":215,"b":130,"dimming":$d}}"""
+                      }
+                  }
+                  val r = (((color shr 16) and 0xFF) * p.gainR).toInt().coerceIn(0, 255)
+                  val g = (((color shr 8) and 0xFF) * p.gainG).toInt().coerceIn(0, 255)
+                  val b = ((color and 0xFF) * p.gainB).toInt().coerceIn(0, 255)
+                  return """{"method":"setPilot","params":{"state":true,"r":$r,"g":$g,"b":$b,"dimming":$d}}"""
+              }
+          }
+
+          /** Plays effects on the bulbs, one at a time, on a background thread. */
+          object Effects {
+              /** The movie-lights loop stays quiet until this time so it doesn't fight an effect. */
+              @Volatile
+              var busyUntil = 0L
+
+              private val exec = Executors.newSingleThreadExecutor { r ->
+                  val t = Thread(r)
+                  t.isDaemon = true
+                  t
+              }
+
+              /** shared = the sender the caller already has; null = use the bulbs found earlier. */
+              fun fire(ctx: Context, kind: Int, shared: Sender?) {
+                  val app = ctx.applicationContext
+                  val steps = Fx.script(kind, Look.get(app, Look.K_GENTLE) == 1)
+                  if (steps.isEmpty()) return
+                  var total = 0
+                  for (st in steps) total += st.ms
+                  busyUntil = maxOf(busyUntil, SystemClock.elapsedRealtime()) + total + 150L
+
+                  exec.execute {
+                      var own: Sender? = null
+                      try {
+                          val s: Sender
+                          if (shared != null) {
+                              s = shared
+                          } else {
+                              val tmp = Sender(app)
+                              tmp.refresh()
+                              own = tmp
+                              s = tmp
+                          }
+                          for (st in steps) {
+                              if (st.scene > 0) s.sendScene(st.scene) else s.sendSplit(st.a, st.da, st.b, st.db)
+                              Thread.sleep(st.ms.toLong())
+                          }
+                      } catch (e: Exception) {
+                      } finally {
+                          own?.close()
+                      }
+                  }
+              }
+          }
+
+          /** The list of cues for the loaded track. Changes are saved next to the track. */
+          object CueBook {
+              fun set(list: List<Cue>) {
+                  Player.cues = list.sortedBy { it.ms }
+                  Player.cueVersion++
+              }
+
+              private fun persist(ctx: Context) {
+                  val t = Player.track ?: return
+                  Tracks.saveCues(ctx, t.id, Player.cues)
+              }
+
+              fun add(ctx: Context, c: Cue) {
+                  set(Player.cues + c)
+                  persist(ctx)
+              }
+
+              fun remove(ctx: Context, c: Cue) {
+                  set(Player.cues.filter { it !== c })
+                  persist(ctx)
+              }
+
+              fun clearAuto(ctx: Context) {
+                  set(Player.cues.filter { !it.auto })
+                  persist(ctx)
+              }
+          }
+          EOF
+
+          cat > app/src/main/java/com/example/wizsync/Look.kt <<'EOF'
+          package com.example.wizsync
+
+          import android.app.Notification
+          import android.app.NotificationChannel
+          import android.app.NotificationManager
+          import android.app.Service
+          import android.content.Context
+          import android.content.pm.ServiceInfo
+          import android.graphics.Color
+          import android.os.Build
+          import java.net.DatagramPacket
+          import java.net.DatagramSocket
+          import java.net.InetAddress
+          import kotlin.math.pow
+
+          /** Works out the "scene color" of one frame from a stream of pixels. */
+          class Accum {
+              private var wr = 0.0
+              private var wg = 0.0
+              private var wb = 0.0
+              private var ws = 0.0
+              private var vsum = 0.0
+              private var n = 0
+
+              fun reset() {
+                  wr = 0.0
+                  wg = 0.0
+                  wb = 0.0
+                  ws = 0.0
+                  vsum = 0.0
+                  n = 0
+              }
+
+              fun add(pr: Int, pg: Int, pb: Int) {
+                  val mx = maxOf(pr, pg, pb)
+                  vsum += mx
+                  n++
+                  // Skip near-black pixels (letterbox bars, deep shadows) so they don't wash out the scene.
+                  if (mx < 24) return
+                  val mn = minOf(pr, pg, pb)
+                  val v = mx / 255.0
+                  val sat = (mx - mn).toDouble() / mx
+                  // Bright, colorful pixels count the most.
+                  val wt = v * v * (0.15 + sat)
+                  wr += pr * wt
+                  wg += pg * wt
+                  wb += pb * wt
+                  ws += wt
+              }
+
+              /** [r, g, b, brightness], each 0..255. r = g = b = 0 means "no usable color in this frame". */
+              fun result(): IntArray {
+                  val v = if (n > 0) (vsum / n).toInt().coerceIn(0, 255) else 0
+                  if (ws < 0.0001) return intArrayOf(0, 0, 0, v)
+                  return intArrayOf(
+                      (wr / ws).toInt().coerceIn(0, 255),
+                      (wg / ws).toInt().coerceIn(0, 255),
+                      (wb / ws).toInt().coerceIn(0, 255),
+                      v
+                  )
+              }
+          }
+
+          data class LookParams(
+              val minDim: Int,
+              val gamma: Float,
+              val satBoost: Float,
+              val minSat: Float,
+              val gainR: Float,
+              val gainG: Float,
+              val gainB: Float
+          )
+
+          /** Color and brightness settings. The sliders in the app write these; live sync and movie lights read them. */
+          object Look {
+              const val K_MIN_DIM = "minDim"   // 10..100 %
+              const val K_BOOST = "boost"      // 0..100  (dark-scene boost)
+              const val K_SAT = "sat"          // 0..100  (saturation boost)
+              const val K_MIN_SAT = "minSat"   // 0..100 %
+              const val K_R = "gainR"          // 40..100 %
+              const val K_G = "gainG"
+              const val K_B = "gainB"
+              const val K_GENTLE = "gentle"    // 0/1: softer, fewer flashes
+              const val K_MAXFLASH = "maxflash" // 0/1: drive the white LEDs too for brighter flashes
+              const val K_DETECT = "detect"    // 0/1: find lightning/blasts while analyzing
+              const val K_SENS = "sens"        // 1..100: detection sensitivity
+
+              private val defaults = mapOf(
+                  K_MIN_DIM to 40, K_BOOST to 57, K_SAT to 60, K_MIN_SAT to 70,
+                  K_R to 100, K_G to 100, K_B to 80,
+                  K_GENTLE to 0, K_MAXFLASH to 1, K_DETECT to 1, K_SENS to 50
+              )
+
+              private fun prefs(ctx: Context) = ctx.getSharedPreferences("look", Context.MODE_PRIVATE)
+
+              fun get(ctx: Context, key: String): Int = prefs(ctx).getInt(key, defaults.getValue(key))
+
+              fun set(ctx: Context, key: String, value: Int) {
+                  prefs(ctx).edit().putInt(key, value).apply()
+              }
+
+              fun reset(ctx: Context) {
+                  prefs(ctx).edit().clear().apply()
+              }
+
+              fun params(ctx: Context): LookParams = LookParams(
+                  minDim = get(ctx, K_MIN_DIM).coerceIn(10, 100),
+                  gamma = 1f - 0.7f * get(ctx, K_BOOST) / 100f,
+                  satBoost = 1f + 2f * get(ctx, K_SAT) / 100f,
+                  minSat = get(ctx, K_MIN_SAT).coerceIn(0, 100) / 100f,
+                  gainR = get(ctx, K_R) / 100f,
+                  gainG = get(ctx, K_G) / 100f,
+                  gainB = get(ctx, K_B) / 100f
+              )
+
+              class Out(val white: Boolean, val r: Int, val g: Int, val b: Int, val dim: Int)
+
+              /** Turns a scene color (0..255 each) and brightness (0..1) into what the bulb is told. */
+              fun compute(p: LookParams, r: Float, g: Float, b: Float, v: Float): Out {
+                  val dim = (p.minDim + (100 - p.minDim) * v.coerceIn(0f, 1f).pow(p.gamma)).toInt()
+                      .coerceIn(p.minDim, 100)
+
+                  val hsv = FloatArray(3)
+                  Color.RGBToHSV(
+                      r.toInt().coerceIn(0, 255),
+                      g.toInt().coerceIn(0, 255),
+                      b.toInt().coerceIn(0, 255),
+                      hsv
+                  )
+
+                  // Almost no color in the scene: use the white LEDs instead of a washed-out RGB mix.
+                  if (hsv[1] < 0.12f) return Out(true, 255, 255, 255, dim)
+
+                  // Keep the hue but send it at full strength with no white component, otherwise the bulb's
+                  // red and blue LEDs overpower green and everything looks pink.
+                  val sat = (hsv[1] * p.satBoost).coerceIn(p.minSat, 1f)
+                  val c = Color.HSVToColor(floatArrayOf(hsv[0], sat, 1f))
+                  return Out(
+                      false,
+                      (Color.red(c) * p.gainR).toInt().coerceIn(0, 255),
+                      (Color.green(c) * p.gainG).toInt().coerceIn(0, 255),
+                      (Color.blue(c) * p.gainB).toInt().coerceIn(0, 255),
+                      dim
+                  )
+              }
+
+              fun json(o: Out): String =
+                  if (o.white) {
+                      """{"method":"setPilot","params":{"state":true,"temp":4500,"dimming":${o.dim}}}"""
+                  } else {
+                      """{"method":"setPilot","params":{"state":true,"r":${o.r},"g":${o.g},"b":${o.b},"dimming":${o.dim}}}"""
+                  }
+
+              /** The color a bulb would show for a given scene color, for the preview dots. */
+              fun preview(ctx: Context, r: Float, g: Float, b: Float): Int {
+                  val o = compute(params(ctx), r, g, b, 1f)
+                  return if (o.white) Color.rgb(255, 244, 229) else Color.rgb(o.r, o.g, o.b)
+              }
+          }
+
+          /** Finds the bulbs once, then sends colors to the ones that are switched on in the app. */
+          class Sender(private val ctx: Context) {
+              private val sock = DatagramSocket()
+              private var targets: List<Pair<String, InetAddress>> = emptyList()
+
+              /** Scans for bulbs (takes a few seconds). Returns how many are switched on for sync. */
+              fun refresh(): Int {
+                  val list = Wiz.known(10 * 60 * 1000L) ?: Wiz.discover()
+                  targets = list.map { it.key to InetAddress.getByName(it.ip) }
+                  return active()
+              }
+
+              fun active(): Int {
+                  val off = Wiz.disabled(ctx)
+                  return targets.count { it.first !in off }
+              }
+
+              fun total(): Int = targets.size
+
+              fun send(r: Float, g: Float, b: Float, v: Float) {
+                  val out = compute(r, g, b, v)
+                  val msg = Look.json(out).toByteArray()
+                  val off = Wiz.disabled(ctx)
+                  for ((key, ip) in targets) {
+                      if (key in off) continue
+                      try {
+                          sock.send(DatagramPacket(msg, msg.size, ip, Wiz.PORT))
+                      } catch (e: Exception) {
+                      }
+                  }
+              }
+
+              /** For effects: even-numbered bulbs get color a, odd-numbered get color b (0xRRGGBB, or Fx.W for white). */
+              fun sendSplit(a: Int, da: Int, b: Int, db: Int) {
+                  val p = Look.params(ctx)
+                  val boost = Look.get(ctx, Look.K_MAXFLASH) == 1
+                  val off = Wiz.disabled(ctx)
+                  var idx = 0
+                  for ((key, ip) in targets) {
+                      if (key in off) continue
+                      val even = idx % 2 == 0
+                      idx++
+                      val msg = Fx.json(if (even) a else b, if (even) da else db, p, boost).toByteArray()
+                      // Effects are short, so send each step twice in case the bulb misses one packet.
+                      raw(ip, msg)
+                      raw(ip, msg)
+                  }
+              }
+
+              /** Starts one of the bulb's built-in scenes. */
+              fun sendScene(sceneId: Int) {
+                  val msg =
+                      """{"method":"setPilot","params":{"state":true,"sceneId":$sceneId,"speed":100,"dimming":100}}"""
+                          .toByteArray()
+                  val off = Wiz.disabled(ctx)
+                  for ((key, ip) in targets) {
+                      if (key in off) continue
+                      raw(ip, msg)
+                  }
+              }
+
+              private fun raw(ip: InetAddress, msg: ByteArray) {
+                  try {
+                      sock.send(DatagramPacket(msg, msg.size, ip, Wiz.PORT))
+                  } catch (e: Exception) {
+                  }
+              }
+
+              private fun compute(r: Float, g: Float, b: Float, v: Float): Look.Out =
+                  Look.compute(Look.params(ctx), r, g, b, v)
+
+              fun close() {
+                  sock.close()
+              }
+          }
+
+          object Notif {
+              private const val CH = "sync"
+
+              fun build(ctx: Context, text: String): Notification {
+                  val nm = ctx.getSystemService(NotificationManager::class.java)
+                  nm.createNotificationChannel(
+                      NotificationChannel(CH, "WiZ Sync", NotificationManager.IMPORTANCE_LOW)
+                  )
+                  return Notification.Builder(ctx, CH)
+                      .setContentTitle("WiZ Sync")
+                      .setContentText(text)
+                      .setSmallIcon(android.R.drawable.ic_menu_view)
+                      .build()
+              }
+
+              fun update(ctx: Context, id: Int, text: String) {
+                  ctx.getSystemService(NotificationManager::class.java).notify(id, build(ctx, text))
+              }
+
+              fun startFg(s: Service, id: Int, text: String, type: Int) {
+                  if (Build.VERSION.SDK_INT >= 29) {
+                      s.startForeground(id, build(s, text), type)
+                  } else {
+                      s.startForeground(id, build(s, text))
+                  }
+              }
+          }
+          EOF
+
+          cat > app/src/main/java/com/example/wizsync/MainActivity.kt <<'EOF'
+          package com.example.wizsync
+
+          import android.app.Activity
+          import android.content.ActivityNotFoundException
+          import android.content.Intent
+          import android.graphics.Color
+          import android.graphics.drawable.GradientDrawable
+          import android.media.projection.MediaProjectionManager
+          import android.net.Uri
+          import android.os.Bundle
+          import android.os.Handler
+          import android.os.Looper
+          import android.os.SystemClock
+          import android.provider.OpenableColumns
+          import android.text.InputType
+          import android.view.Gravity
+          import android.view.View
+          import android.view.ViewGroup
+          import android.widget.EditText
+          import android.widget.LinearLayout
+          import android.widget.ScrollView
+          import android.widget.TextView
+          import android.widget.Toast
+          import androidx.activity.result.contract.ActivityResultContracts
+          import androidx.appcompat.app.AlertDialog
+          import androidx.appcompat.app.AppCompatActivity
+          import com.google.android.material.button.MaterialButton
+          import com.google.android.material.button.MaterialButtonToggleGroup
+          import com.google.android.material.materialswitch.MaterialSwitch
+          import com.google.android.material.progressindicator.LinearProgressIndicator
+          import com.google.android.material.slider.Slider
+          import com.google.android.material.tabs.TabLayout
+
+          class MainActivity : AppCompatActivity() {
+
+              private val ui = Handler(Looper.getMainLooper())
+              private val pages = ArrayList<LinearLayout>()
+
+              private lateinit var bulbStatus: TextView
+              private lateinit var bulbList: LinearLayout
+
+              private lateinit var analyzeStatus: TextView
+              private lateinit var analyzeBar: LinearProgressIndicator
+              private lateinit var analyzeBtn: MaterialButton
+              private lateinit var cancelBtn: MaterialButton
+              private lateinit var libList: LinearLayout
+              private lateinit var nowTitle: TextView
+              private lateinit var timeLabel: TextView
+              private lateinit var seek: Slider
+              private lateinit var playBtn: MaterialButton
+
+              private lateinit var effectBtn: MaterialButton
+              private lateinit var cueHeader: TextView
+              private lateinit var cueList: LinearLayout
+              private lateinit var minEdit: EditText
+              private lateinit var secEdit: EditText
+
+              private var dragging = false
+              private var libShown = -1
+              private var cueShown = -1
+              private var cuePage = 0
+              private var selectedKind = Fx.LIGHTNING
+              private var intervalMs = 500
+
+              private val capture =
+                  registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { r ->
+                      val d = r.data
+                      if (r.resultCode == Activity.RESULT_OK && d != null) {
+                          val i = Intent(this, SyncService::class.java)
+                              .putExtra("code", r.resultCode)
+                              .putExtra("data", d)
+                          startForegroundService(i)
+                      }
+                  }
+
+              private val pickVideo =
+                  registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+                      if (uri != null) startAnalysis(uri)
+                  }
+
+              private val refresher = object : Runnable {
+                  override fun run() {
+                      refreshMovies()
+                      ui.postDelayed(this, 500)
+                  }
+              }
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+
+                  // ---- header ----
+                  val header = LinearLayout(this)
+                  header.orientation = LinearLayout.VERTICAL
+                  header.setPadding(dp(22), dp(24), dp(22), dp(22))
+                  val headerBg = GradientDrawable(
+                      GradientDrawable.Orientation.TL_BR,
+                      intArrayOf(Pal.accent2, Pal.accent)
+                  )
+                  headerBg.cornerRadius = dp(26).toFloat()
+                  header.background = headerBg
+                  header.addView(label("WiZ Sync", 30f, Color.WHITE, true))
+                  header.addView(label("Ambient light for your screen, and for movies you can't capture.", 14f, Color.parseColor("#FFF1E6")))
+                  val headerLp = LinearLayout.LayoutParams(
+                      ViewGroup.LayoutParams.MATCH_PARENT,
+                      ViewGroup.LayoutParams.WRAP_CONTENT
+                  )
+                  headerLp.bottomMargin = dp(10)
+                  header.layoutParams = headerLp
+
+                  // ---- pages ----
+                  pages.add(buildBulbs())
+                  pages.add(buildLive())
+                  pages.add(buildMovies())
+                  pages.add(buildLook())
+
+                  val content = LinearLayout(this)
+                  content.orientation = LinearLayout.VERTICAL
+                  for (p in pages) content.addView(p)
+                  val scroll = ScrollView(this)
+                  scroll.addView(content)
+
+                  // ---- tabs ----
+                  val tabs = TabLayout(this)
+                  tabs.tabMode = TabLayout.MODE_SCROLLABLE
+                  tabs.setBackgroundColor(Color.TRANSPARENT)
+                  tabs.setSelectedTabIndicatorColor(Pal.accent)
+                  tabs.setTabTextColors(Pal.sub, Pal.text)
+                  for (name in listOf("Bulbs", "Live", "Movie lights", "Look")) {
+                      tabs.addTab(tabs.newTab().setText(name))
+                  }
+                  tabs.addOnTabSelectedListener(object : TabLayout.OnTabSelectedListener {
+                      override fun onTabSelected(tab: TabLayout.Tab?) {
+                          showPage(tab?.position ?: 0)
+                      }
+
+                      override fun onTabUnselected(tab: TabLayout.Tab?) {}
+                      override fun onTabReselected(tab: TabLayout.Tab?) {}
+                  })
+
+                  val tabsLp = LinearLayout.LayoutParams(
+                      ViewGroup.LayoutParams.MATCH_PARENT,
+                      ViewGroup.LayoutParams.WRAP_CONTENT
+                  )
+                  tabsLp.bottomMargin = dp(8)
+
+                  val root = LinearLayout(this)
+                  root.orientation = LinearLayout.VERTICAL
+                  root.setBackgroundColor(Pal.bg)
+                  root.setPadding(dp(16), dp(16), dp(16), 0)
+                  root.addView(header)
+                  root.addView(tabs, tabsLp)
+                  root.addView(scroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+                  setContentView(root)
+
+                  showPage(0)
+                  scan()
+              }
+
+              override fun onResume() {
+                  super.onResume()
+                  ui.post(refresher)
+              }
+
+              override fun onPause() {
+                  super.onPause()
+                  ui.removeCallbacks(refresher)
+              }
+
+              private fun showPage(index: Int) {
+                  for ((k, p) in pages.withIndex()) {
+                      p.visibility = if (k == index) View.VISIBLE else View.GONE
+                  }
+              }
+
+              private fun toast(s: String) {
+                  Toast.makeText(this, s, Toast.LENGTH_LONG).show()
+              }
+
+              // =====================================================================
+              // Bulbs
+              // =====================================================================
+
+              private fun buildBulbs(): LinearLayout {
+                  val box = card("Your bulbs", "WiZ bulbs found on this Wi-Fi. Switch off any bulb you don't want in the sync.")
+                  bulbStatus = label("", 15f, Pal.sub)
+                  bulbList = LinearLayout(this)
+                  bulbList.orientation = LinearLayout.VERTICAL
+                  box.body.addView(bulbStatus)
+                  box.body.addView(bulbList)
+                  box.body.addView(space(14))
+                  box.body.addView(btn("Rescan", false) { scan() })
+                  return page(box.card)
+              }
+
+              private fun scan() {
+                  bulbStatus.text = "Scanning for WiZ bulbs..."
+                  bulbList.removeAllViews()
+                  Thread {
+                      val found = Wiz.discover()
+                      runOnUiThread { renderBulbs(found) }
+                  }.start()
+              }
+
+              private fun renderBulbs(found: List<Bulb>) {
+                  bulbList.removeAllViews()
+                  bulbStatus.text = if (found.isEmpty()) {
+                      "No WiZ bulbs found. Check that this device is on the same Wi-Fi and that local communication is allowed in the WiZ app."
+                  } else {
+                      "${found.size} WiZ bulb(s) found. Switch on = used in sync."
+                  }
+                  val off = Wiz.disabled(this)
+
+                  found.forEachIndexed { n, b ->
+                      val t = tile()
+
+                      val sw = MaterialSwitch(this)
+                      sw.text = "Bulb ${n + 1}   ${b.ip}"
+                      sw.textSize = 18f
+                      sw.setTextColor(Pal.text)
+                      sw.isChecked = b.key !in off
+                      sw.setOnCheckedChangeListener { _, on -> Wiz.setEnabled(this, b.key, on) }
+
+                      val state = when (b.on) {
+                          true -> "On"
+                          false -> "Off"
+                          else -> "?"
+                      }
+                      val signal = if (b.rssi != null) "  |  ${b.rssi} dBm" else ""
+                      val mac = b.mac.ifEmpty { "?" }
+                      val model = b.model.ifEmpty { "?" }
+                      val fw = b.fw.ifEmpty { "?" }
+                      val info = label(
+                          "MAC: $mac\nModel: $model  |  Firmware: $fw\nState: $state$signal",
+                          13f,
+                          Pal.sub
+                      )
+                      info.setPadding(0, dp(6), 0, dp(10))
+
+                      val blink = btn("Blink this bulb", false) {
+                          val endOn = b.on != false
+                          Thread { Wiz.blink(b.ip, endOn) }.start()
+                      }
+
+                      t.addView(sw)
+                      t.addView(info)
+                      t.addView(blink)
+                      bulbList.addView(t)
+                  }
+              }
+
+              // =====================================================================
+              // Live sync
+              // =====================================================================
+
+              private fun buildLive(): LinearLayout {
+                  val box = card(
+                      "Live screen sync",
+                      "Mirrors this screen's colors onto your bulbs in real time. Great for YouTube and most apps. Protected apps such as Netflix show up black here, so use Movie lights for those."
+                  )
+                  box.body.addView(
+                      row(
+                          btn("Start") { startLive() },
+                          btn("Stop", false) { stopService(Intent(this, SyncService::class.java)) }
+                      )
+                  )
+                  return page(box.card)
+              }
+
+              private fun startLive() {
+                  try {
+                      val mpm = getSystemService(MediaProjectionManager::class.java)
+                      capture.launch(mpm.createScreenCaptureIntent())
+                  } catch (e: ActivityNotFoundException) {
+                      toast("This device has no screen-capture permission dialog")
+                  }
+              }
+
+              // =====================================================================
+              // Movie lights
+              // =====================================================================
+
+              private fun buildMovies(): LinearLayout {
+                  // ---- 1) prepare a movie ----
+                  val a = card(
+                      "Prepare a movie",
+                      "Pick a video file stored on this device. The app reads its colors, moment by moment, and saves them. Later you can play those lights next to the same movie on any screen, even in apps that block screen capture."
+                  )
+                  a.body.addView(label("Detail level", 14f, Pal.sub))
+                  a.body.addView(space(6))
+
+                  val group = MaterialButtonToggleGroup(this)
+                  group.isSingleSelection = true
+                  group.isSelectionRequired = true
+                  var defaultId = View.NO_ID
+                  for ((lbl, ms) in listOf("1 per sec" to 1000, "2 per sec" to 500, "4 per sec" to 250)) {
+                      val b = MaterialButton(this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle)
+                      b.text = lbl
+                      b.tag = ms
+                      b.id = View.generateViewId()
+                      group.addView(b)
+                      if (ms == 500) defaultId = b.id
+                  }
+                  group.check(defaultId)
+                  group.addOnButtonCheckedListener { g, checkedId, isChecked ->
+                      if (isChecked) intervalMs = g.findViewById<View>(checkedId).tag as Int
+                  }
+                  a.body.addView(group)
+                  a.body.addView(space(14))
+
+                  val detect = MaterialSwitch(this)
+                  detect.text = "Find lightning and blasts automatically"
+                  detect.textSize = 15f
+                  detect.setTextColor(Pal.text)
+                  detect.isChecked = Look.get(this, Look.K_DETECT) == 1
+                  detect.setOnCheckedChangeListener { _, on -> Look.set(this, Look.K_DETECT, if (on) 1 else 0) }
+                  a.body.addView(detect)
+                  a.body.addView(
+                      sliderRow("Detection sensitivity", 1, 100, Look.get(this, Look.K_SENS), { "$it" }) { v ->
+                          Look.set(this, Look.K_SENS, v)
+                      }
+                  )
+                  a.body.addView(space(8))
+
+                  analyzeBtn = btn("Choose video and analyze") { chooseVideo() }
+                  a.body.addView(analyzeBtn)
+
+                  analyzeStatus = label("", 13f, Pal.sub)
+                  analyzeStatus.setPadding(0, dp(10), 0, dp(6))
+                  a.body.addView(analyzeStatus)
+
+                  analyzeBar = LinearProgressIndicator(this)
+                  analyzeBar.max = 1000
+                  analyzeBar.visibility = View.GONE
+                  a.body.addView(analyzeBar)
+
+                  cancelBtn = btn("Cancel analysis", false) { Jobs.cancel = true }
+                  cancelBtn.visibility = View.GONE
+                  a.body.addView(cancelBtn)
+
+                  // ---- 2) saved tracks ----
+                  val b = card("Saved tracks", "Light tracks stored on this device.")
+                  libList = LinearLayout(this)
+                  libList.orientation = LinearLayout.VERTICAL
+                  b.body.addView(libList)
+
+                  // ---- 3) play along ----
+                  val p = card(
+                      "Play along",
+                      "Start the movie on your TV and press Play here at the same moment. Use the nudge buttons if the lights run early or late."
+                  )
+                  nowTitle = label("No track loaded", 17f, Pal.text, true)
+                  timeLabel = label("0:00 / 0:00", 14f, Pal.accent, true)
+                  p.body.addView(nowTitle)
+                  p.body.addView(timeLabel)
+
+                  seek = Slider(this)
+                  seek.valueFrom = 0f
+                  seek.valueTo = 1000f
+                  seek.stepSize = 1f
+                  seek.value = 0f
+                  seek.addOnChangeListener { _, v, fromUser ->
+                      val t = Player.track
+                      if (fromUser && t != null) Player.seek((t.durationMs * v / 1000f).toLong())
+                  }
+                  seek.addOnSliderTouchListener(object : Slider.OnSliderTouchListener {
+                      override fun onStartTrackingTouch(slider: Slider) {
+                          dragging = true
+                      }
+
+                      override fun onStopTrackingTouch(slider: Slider) {
+                          dragging = false
+                      }
+                  })
+                  p.body.addView(seek)
+
+                  playBtn = btn("Play") { togglePlay() }
+                  p.body.addView(
+                      row(
+                          playBtn,
+                          btn("Stop", false) {
+                              Player.pause()
+                              Player.seek(0L)
+                              stopService(Intent(this, PlayService::class.java))
+                          }
+                      )
+                  )
+                  p.body.addView(space(10))
+                  p.body.addView(row(nudge("-60s", -60_000L), nudge("-10s", -10_000L), nudge("+10s", 10_000L), nudge("+60s", 60_000L)))
+                  p.body.addView(space(6))
+                  p.body.addView(row(nudge("-1s", -1_000L), nudge("-0.25s", -250L), nudge("+0.25s", 250L), nudge("+1s", 1_000L)))
+
+                  val e = buildEffects()
+                  return page(a.card, b.card, p.card, e)
+              }
+
+              // =====================================================================
+              // Effects and cues
+              // =====================================================================
+
+              private fun numberField(hintText: String): EditText {
+                  val f = EditText(this)
+                  f.hint = hintText
+                  f.inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL
+                  f.setTextColor(Pal.text)
+                  f.setHintTextColor(Pal.sub)
+                  f.gravity = Gravity.CENTER
+                  return f
+              }
+
+              private fun compact(text: String, onClick: () -> Unit): MaterialButton {
+                  val b = btn(text, false, onClick)
+                  b.textSize = 13f
+                  b.minWidth = 0
+                  b.minimumWidth = 0
+                  b.setPadding(dp(2), dp(8), dp(2), dp(8))
+                  return b
+              }
+
+              private fun buildEffects(): LinearLayout {
+                  val e = card(
+                      "Effects and cues",
+                      "Add light effects at exact moments of the loaded movie. Finding lightning and blasts automatically is done when you analyze a video; you can also add your own here."
+                  )
+                  e.body.addView(label("Effect", 14f, Pal.sub))
+                  effectBtn = btn(Fx.name(selectedKind), false) { chooseEffect() }
+                  e.body.addView(effectBtn)
+                  e.body.addView(space(8))
+                  e.body.addView(
+                      row(
+                          btn("Fire now") { Effects.fire(this, selectedKind, null) },
+                          btn("Mark here") { markHere() }
+                      )
+                  )
+                  e.body.addView(label("Fire now plays it on the bulbs. Mark here saves it at the current movie time.", 12f, Pal.sub))
+                  e.body.addView(space(14))
+
+                  e.body.addView(label("Add at a time", 14f, Pal.sub))
+                  minEdit = numberField("min")
+                  secEdit = numberField("sec")
+                  e.body.addView(row(minEdit, secEdit, btn("Add") { addAtTime() }))
+                  e.body.addView(space(14))
+
+                  cueHeader = label("No cues yet", 14f, Pal.text, true)
+                  e.body.addView(cueHeader)
+                  cueList = LinearLayout(this)
+                  cueList.orientation = LinearLayout.VERTICAL
+                  e.body.addView(cueList)
+                  e.body.addView(space(10))
+                  e.body.addView(
+                      row(
+                          compact("Prev") {
+                              cuePage = maxOf(0, cuePage - 1)
+                              renderCues()
+                          },
+                          compact("Next") {
+                              cuePage++
+                              renderCues()
+                          },
+                          compact("Near now") { jumpCuesToNow() }
+                      )
+                  )
+                  e.body.addView(space(8))
+                  e.body.addView(
+                      btn("Delete auto-detected cues", false) {
+                          CueBook.clearAuto(this)
+                          toast("Auto-detected cues removed")
+                      }
+                  )
+                  return page(e.card)
+              }
+
+              private fun chooseEffect() {
+                  val names = Fx.all.map { Fx.name(it) }.toTypedArray()
+                  AlertDialog.Builder(this)
+                      .setTitle("Choose an effect")
+                      .setItems(names) { _, i ->
+                          selectedKind = Fx.all[i]
+                          effectBtn.text = Fx.name(selectedKind)
+                      }
+                      .show()
+              }
+
+              private fun markHere() {
+                  if (Player.track == null) {
+                      toast("Load a saved track first")
+                      return
+                  }
+                  // People tap a moment after they see it, so save it a little earlier.
+                  val ms = maxOf(0L, Player.position() - 300L)
+                  CueBook.add(this, Cue(ms, selectedKind, false))
+                  toast("Added ${Fx.name(selectedKind)} at ${fmtMs(ms)}")
+              }
+
+              private fun addAtTime() {
+                  val t = Player.track
+                  if (t == null) {
+                      toast("Load a saved track first")
+                      return
+                  }
+                  val mm = minEdit.text.toString().toDoubleOrNull() ?: 0.0
+                  val ss = secEdit.text.toString().toDoubleOrNull() ?: 0.0
+                  val ms = ((mm * 60.0 + ss) * 1000.0).toLong()
+                  if (ms < 0L || ms > t.durationMs) {
+                      toast("That time is outside this movie")
+                      return
+                  }
+                  CueBook.add(this, Cue(ms, selectedKind, false))
+                  toast("Added ${Fx.name(selectedKind)} at ${fmtMs(ms)}")
+              }
+
+              private fun jumpCuesToNow() {
+                  val pos = Player.position() - 1000L
+                  val all = Player.cues
+                  var idx = all.indexOfFirst { it.ms >= pos }
+                  if (idx < 0) idx = maxOf(0, all.size - 1)
+                  cuePage = idx / 15
+                  renderCues()
+              }
+
+              private fun renderCues() {
+                  cueShown = Player.cueVersion
+                  cueList.removeAllViews()
+                  val all = Player.cues
+                  val pageSize = 15
+                  val pages = maxOf(1, (all.size + pageSize - 1) / pageSize)
+                  cuePage = cuePage.coerceIn(0, pages - 1)
+                  val from = cuePage * pageSize
+                  val to = minOf(all.size, from + pageSize)
+                  cueHeader.text = if (all.isEmpty()) "No cues yet" else "Cues ${from + 1}-$to of ${all.size}"
+                  for (k in from until to) {
+                      val c = all[k]
+                      val tl = tile()
+                      val auto = if (c.auto) "  (auto)" else ""
+                      tl.addView(label("${fmtMs(c.ms)}   ${Fx.name(c.kind)}$auto", 15f, Pal.text, true))
+                      tl.addView(space(6))
+                      tl.addView(
+                          row(
+                              compact("Go") { Player.seek(maxOf(0L, c.ms - 3000L)) },
+                              compact("Test") { Effects.fire(this, c.kind, null) },
+                              compact("Delete") { CueBook.remove(this, c) }
+                          )
+                      )
+                      cueList.addView(tl)
+                  }
+              }
+
+              private fun nudge(text: String, deltaMs: Long): MaterialButton {
+                  val b = btn(text, false) { Player.nudge(deltaMs) }
+                  b.textSize = 13f
+                  b.minWidth = 0
+                  b.minimumWidth = 0
+                  b.setPadding(dp(2), dp(8), dp(2), dp(8))
+                  return b
+              }
+
+              private fun chooseVideo() {
+                  if (Jobs.running) {
+                      toast("A video is already being analyzed")
+                      return
+                  }
+                  try {
+                      pickVideo.launch(arrayOf("video/*"))
+                  } catch (e: ActivityNotFoundException) {
+                      toast("This device has no file picker")
+                  }
+              }
+
+              private fun startAnalysis(uri: Uri) {
+                  try {
+                      contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                  } catch (e: Exception) {
+                  }
+                  val i = Intent(this, AnalyzeService::class.java)
+                  i.data = uri
+                  i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                  i.putExtra("name", displayName(uri))
+                  i.putExtra("interval", intervalMs)
+                  startForegroundService(i)
+                  Jobs.message = ""
+              }
+
+              private fun displayName(uri: Uri): String {
+                  var name = "Video"
+                  try {
+                      val c = contentResolver.query(uri, null, null, null, null)
+                      if (c != null) {
+                          if (c.moveToFirst()) {
+                              val ix = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                              if (ix >= 0) name = c.getString(ix).substringBeforeLast('.')
+                          }
+                          c.close()
+                      }
+                  } catch (e: Exception) {
+                  }
+                  return name
+              }
+
+              private fun togglePlay() {
+                  if (Player.track == null) {
+                      toast("Load a saved track first")
+                      return
+                  }
+                  if (Player.playing) {
+                      Player.pause()
+                  } else {
+                      if (!PlayService.running) startForegroundService(Intent(this, PlayService::class.java))
+                      Player.play()
+                  }
+              }
+
+              private fun renderLibrary() {
+                  libList.removeAllViews()
+                  libShown = Jobs.libraryVersion
+                  val items = Tracks.list(this)
+                  if (items.isEmpty()) {
+                      libList.addView(label("Nothing saved yet. Analyze a video first.", 14f, Pal.sub))
+                      return
+                  }
+                  for (t in items) {
+                      val tl = tile()
+                      tl.addView(label(t.name, 16f, Pal.text, true))
+                      val detail = label(
+                          "${fmtDur(t.durationMs)}  |  ${1000 / t.intervalMs} per sec  |  ${t.sizeBytes / 1024} KB",
+                          13f,
+                          Pal.sub
+                      )
+                      detail.setPadding(0, dp(2), 0, dp(10))
+                      tl.addView(detail)
+                      tl.addView(
+                          row(
+                              btn("Use this track") { loadTrack(t.id) },
+                              btn("Delete", false) { deleteTrack(t.id) }
+                          )
+                      )
+                      libList.addView(tl)
+                  }
+              }
+
+              private fun loadTrack(id: String) {
+                  val t = Tracks.load(this, id)
+                  if (t == null) {
+                      toast("Could not open that track")
+                  } else {
+                      Player.load(t)
+                      CueBook.set(Tracks.loadCues(this, id))
+                      cuePage = 0
+                      toast("Loaded: ${t.name}")
+                  }
+              }
+
+              private fun deleteTrack(id: String) {
+                  if (Player.track?.id == id) {
+                      Player.clear()
+                      stopService(Intent(this, PlayService::class.java))
+                  }
+                  Tracks.delete(this, id)
+                  renderLibrary()
+              }
+
+              /** Called twice a second while the screen is open. */
+              private fun refreshMovies() {
+                  if (Jobs.running) {
+                      val p = Jobs.progress
+                      val elapsed = (SystemClock.elapsedRealtime() - Jobs.startedAt) / 1000f
+                      val eta = if (p > 0.02f) "  |  about ${fmtDur(((elapsed / p - elapsed) * 1000).toLong())} left" else ""
+                      analyzeStatus.text = "Analyzing ${Jobs.title}: ${(p * 100).toInt()}%$eta"
+                      analyzeBar.visibility = View.VISIBLE
+                      analyzeBar.setProgressCompat((p * 1000).toInt(), true)
+                      cancelBtn.visibility = View.VISIBLE
+                      analyzeBtn.isEnabled = false
+                  } else {
+                      analyzeStatus.text = Jobs.message
+                      analyzeBar.visibility = View.GONE
+                      cancelBtn.visibility = View.GONE
+                      analyzeBtn.isEnabled = true
+                  }
+
+                  if (libShown != Jobs.libraryVersion) renderLibrary()
+                  if (cueShown != Player.cueVersion) renderCues()
+
+                  val t = Player.track
+                  if (t == null) {
+                      nowTitle.text = "No track loaded"
+                      timeLabel.text = "0:00 / 0:00"
+                  } else {
+                      nowTitle.text = t.name
+                      val pos = Player.position()
+                      timeLabel.text = "${fmtDur(pos)} / ${fmtDur(t.durationMs)}"
+                      if (!dragging) {
+                          val permille = pos * 1000L / maxOf(t.durationMs, 1L)
+                          seek.value = permille.toFloat().coerceIn(0f, 1000f)
+                      }
+                  }
+                  playBtn.text = if (Player.playing) "Pause" else "Play"
+              }
+
+              // =====================================================================
+              // Look (saturation, brightness, color trim)
+              // =====================================================================
+
+              private fun buildLook(): LinearLayout {
+                  val box = card(
+                      "Color and brightness",
+                      "Fine-tune how scene colors become bulb colors. Changes apply right away to live sync and movie lights."
+                  )
+
+                  // Preview dots: how a few typical scene colors will come out on the bulbs.
+                  val samples = listOf(
+                      floatArrayOf(235f, 130f, 40f),
+                      floatArrayOf(70f, 120f, 80f),
+                      floatArrayOf(60f, 90f, 190f),
+                      floatArrayOf(190f, 70f, 90f),
+                      floatArrayOf(150f, 150f, 150f)
+                  )
+                  val dotRow = LinearLayout(this)
+                  dotRow.orientation = LinearLayout.HORIZONTAL
+                  val dotBgs = ArrayList<GradientDrawable>()
+                  for (s in samples) {
+                      val dot = View(this)
+                      val bg = GradientDrawable()
+                      bg.shape = GradientDrawable.OVAL
+                      dot.background = bg
+                      val lp = LinearLayout.LayoutParams(dp(44), dp(44))
+                      lp.marginEnd = dp(12)
+                      dotRow.addView(dot, lp)
+                      dotBgs.add(bg)
+                  }
+                  fun refreshDots() {
+                      for ((k, s) in samples.withIndex()) {
+                          dotBgs[k].setColor(Look.preview(this, s[0], s[1], s[2]))
+                      }
+                  }
+                  refreshDots()
+                  box.body.addView(label("Preview: fire, forest, blue, rose, gray scenes", 13f, Pal.sub))
+                  box.body.addView(space(8))
+                  box.body.addView(dotRow)
+                  box.body.addView(space(8))
+
+                  fun add(title: String, key: String, from: Int, to: Int) {
+                      box.body.addView(
+                          sliderRow(title, from, to, Look.get(this, key), { "$it%" }) { v ->
+                              Look.set(this, key, v)
+                              refreshDots()
+                          }
+                      )
+                  }
+                  add("Minimum brightness", Look.K_MIN_DIM, 10, 100)
+                  add("Dark-scene boost", Look.K_BOOST, 0, 100)
+                  add("Color saturation", Look.K_SAT, 0, 100)
+                  add("Minimum color strength", Look.K_MIN_SAT, 0, 100)
+                  add("Red level", Look.K_R, 40, 100)
+                  add("Green level", Look.K_G, 40, 100)
+                  add("Blue level", Look.K_B, 40, 100)
+
+                  box.body.addView(space(10))
+                  val gentle = MaterialSwitch(this)
+                  gentle.text = "Gentle flashes (safer)"
+                  gentle.textSize = 15f
+                  gentle.setTextColor(Pal.text)
+                  gentle.isChecked = Look.get(this, Look.K_GENTLE) == 1
+                  gentle.setOnCheckedChangeListener { _, on -> Look.set(this, Look.K_GENTLE, if (on) 1 else 0) }
+                  box.body.addView(gentle)
+                  box.body.addView(
+                      label(
+                          "Fewer, softer flashes for lightning and other effects. Recommended if anyone watching is sensitive to flashing lights.",
+                          12f,
+                          Pal.sub
+                      )
+                  )
+                  box.body.addView(space(10))
+                  val maxFlash = MaterialSwitch(this)
+                  maxFlash.text = "Max flash power (all LEDs)"
+                  maxFlash.textSize = 15f
+                  maxFlash.setTextColor(Pal.text)
+                  maxFlash.isChecked = Look.get(this, Look.K_MAXFLASH) == 1
+                  maxFlash.setOnCheckedChangeListener { _, on -> Look.set(this, Look.K_MAXFLASH, if (on) 1 else 0) }
+                  box.body.addView(maxFlash)
+                  box.body.addView(
+                      label(
+                          "Drives the bulb's white LEDs together with color so lightning and blasts are as bright as a 9W bulb can make them. Turn off if flashes look odd.",
+                          12f,
+                          Pal.sub
+                      )
+                  )
+                  box.body.addView(space(14))
+                  box.body.addView(btn("Reset to defaults", false) {
+                      Look.reset(this)
+                      recreate()
+                  })
+                  return page(box.card)
+              }
+
+              override fun onDestroy() {
+                  ui.removeCallbacksAndMessages(null)
+                  super.onDestroy()
+              }
+          }
+          EOF
+
+          cat > app/src/main/java/com/example/wizsync/PlayService.kt <<'EOF'
+          package com.example.wizsync
+
+          import android.app.Service
+          import android.content.Intent
+          import android.content.pm.ServiceInfo
+          import android.os.Handler
+          import android.os.HandlerThread
+          import android.os.IBinder
+          import android.os.SystemClock
+
+          /** Movie lights: plays a saved color track onto the bulbs, following the clock in Player. */
+          class PlayService : Service() {
+
+              companion object {
+                  @Volatile
+                  var running = false
+
+                  private const val IDLE = Long.MIN_VALUE
+              }
+
+              private var thread: HandlerThread? = null
+              private var handler: Handler? = null
+              private var sender: Sender? = null
+              private val buf = FloatArray(4)
+              private var lastP = IDLE
+              private var tickN = 0
+
+              override fun onBind(i: Intent?): IBinder? = null
+
+              override fun onStartCommand(i: Intent?, flags: Int, startId: Int): Int {
+                  Notif.startFg(this, 3, "Movie lights ready", ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)
+                  if (running) return START_NOT_STICKY
+                  running = true
+
+                  val t = HandlerThread("wiz-play").also { it.start() }
+                  thread = t
+                  val h = Handler(t.looper)
+                  handler = h
+                  h.post {
+                      val s = Sender(this)
+                      sender = s
+                      val n = s.refresh()
+                      Notif.update(this, 3, "Movie lights: $n of ${s.total()} bulb(s)")
+                      tick(h, s)
+                  }
+                  return START_NOT_STICKY
+              }
+
+              private fun tick(h: Handler, s: Sender) {
+                  if (!running) return
+                  val t = Player.track
+                  if (t != null && Player.playing) {
+                      val pos = Player.position()
+                      if (pos >= t.durationMs) {
+                          Player.pause()
+                          lastP = IDLE
+                      } else {
+                          if (lastP == IDLE || pos < lastP || pos - lastP > 400L) {
+                              // first tick, or the position jumped (seek): don't fire cues we skipped over.
+                              // Starting at the very beginning counts as "just before 0" so a cue at 0:00 fires.
+                              lastP = if (lastP == IDLE && pos < 300L) -1L else pos
+                          } else {
+                              for (c in Player.cues) {
+                                  // Effects start a little early so the flash lands on the cue.
+                                  val at = maxOf(0L, c.ms - Fx.leadMs(c.kind))
+                                  if (at > lastP && at <= pos) Effects.fire(this, c.kind, s)
+                              }
+                              lastP = pos
+                          }
+
+                          // Colors go out every other tick (10 per second), and not while an effect is playing.
+                          tickN++
+                          if (tickN % 2 == 0 && SystemClock.elapsedRealtime() >= Effects.busyUntil) {
+                              t.colorAt(pos, buf)
+                              s.send(buf[0], buf[1], buf[2], buf[3] / 255f)
+                          }
+                      }
+                  } else {
+                      lastP = IDLE
+                  }
+                  h.postDelayed({ tick(h, s) }, 50)
+              }
+
+              override fun onDestroy() {
+                  running = false
+                  handler?.removeCallbacksAndMessages(null)
+                  sender?.close()
+                  thread?.quitSafely()
+                  super.onDestroy()
+              }
+          }
+          EOF
+
+          cat > app/src/main/java/com/example/wizsync/SyncService.kt <<'EOF'
+          package com.example.wizsync
+
+          import android.app.Service
+          import android.content.Context
+          import android.content.Intent
+          import android.content.pm.ServiceInfo
+          import android.graphics.PixelFormat
+          import android.hardware.display.DisplayManager
+          import android.hardware.display.VirtualDisplay
+          import android.media.ImageReader
+          import android.media.projection.MediaProjection
+          import android.media.projection.MediaProjectionManager
+          import android.os.Handler
+          import android.os.HandlerThread
+          import android.os.IBinder
+          import android.os.SystemClock
+
+          /** Live sync: mirrors whatever is on this screen onto the bulbs. */
+          class SyncService : Service() {
+
+              private var projection: MediaProjection? = null
+              private var display: VirtualDisplay? = null
+              private var reader: ImageReader? = null
+              private var sender: Sender? = null
+              private var thread: HandlerThread? = null
+
+              override fun onBind(i: Intent?): IBinder? = null
+
+              override fun onStartCommand(i: Intent?, flags: Int, startId: Int): Int {
+                  val data = i?.getParcelableExtra<Intent>("data")
+                  if (i == null || data == null) {
+                      stopSelf()
+                      return START_NOT_STICKY
+                  }
+                  Notif.startFg(this, 1, "Starting...", ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
+
+                  val t = HandlerThread("wiz-sync").also { it.start() }
+                  thread = t
+                  val h = Handler(t.looper)
+
+                  val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                  projection = mpm.getMediaProjection(i.getIntExtra("code", 0), data).also {
+                      it.registerCallback(object : MediaProjection.Callback() {
+                          override fun onStop() {
+                              stopSelf()
+                          }
+                      }, h)
+                  }
+                  h.post { begin(h) }
+                  return START_NOT_STICKY
+              }
+
+              // Runs on the worker thread: find bulbs, then start grabbing frames.
+              private fun begin(h: Handler) {
+                  val s = Sender(this)
+                  sender = s
+                  val n = s.refresh()
+                  Notif.update(this, 1, "Syncing $n of ${s.total()} bulb(s)")
+
+                  val dm = resources.displayMetrics
+                  val w = 96
+                  val hh = (w.toFloat() * dm.heightPixels / dm.widthPixels).toInt().coerceAtLeast(8)
+                  val rd = ImageReader.newInstance(w, hh, PixelFormat.RGBA_8888, 2)
+                  reader = rd
+
+                  val acc = Accum()
+                  var sr = -1f
+                  var sg = 0f
+                  var sb = 0f
+                  var sv = -1f
+                  var last = 0L
+
+                  rd.setOnImageAvailableListener({ r ->
+                      val img = r.acquireLatestImage() ?: return@setOnImageAvailableListener
+                      try {
+                          val now = SystemClock.uptimeMillis()
+                          if (now - last < 100) return@setOnImageAvailableListener // ~10 updates/sec
+                          last = now
+
+                          val p = img.planes[0]
+                          val buf = p.buffer
+                          acc.reset()
+                          for (y in 0 until hh) {
+                              for (x in 0 until w) {
+                                  val o = y * p.rowStride + x * p.pixelStride
+                                  acc.add(
+                                      buf.get(o).toInt() and 0xFF,
+                                      buf.get(o + 1).toInt() and 0xFF,
+                                      buf.get(o + 2).toInt() and 0xFF
+                                  )
+                              }
+                          }
+                          val res = acc.result()
+
+                          // A frame with no usable color keeps the previous color.
+                          if (res[0] != 0 || res[1] != 0 || res[2] != 0) {
+                              val cr = res[0].toFloat()
+                              val cg = res[1].toFloat()
+                              val cb = res[2].toFloat()
+                              if (sr < 0) {
+                                  sr = cr
+                                  sg = cg
+                                  sb = cb
+                              } else {
+                                  sr += (cr - sr) * 0.5f
+                                  sg += (cg - sg) * 0.5f
+                                  sb += (cb - sb) * 0.5f
+                              }
+                          }
+                          val av = res[3] / 255f
+                          sv = if (sv < 0) av else sv + (av - sv) * 0.5f
+                          if (sr >= 0) s.send(sr, sg, sb, sv)
+                      } finally {
+                          img.close()
+                      }
+                  }, h)
+
+                  display = projection?.createVirtualDisplay(
+                      "wiz-sync", w, hh, dm.densityDpi,
+                      DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, rd.surface, null, h
+                  )
+              }
+
+              override fun onDestroy() {
+                  display?.release()
+                  reader?.close()
+                  projection?.stop()
+                  sender?.close()
+                  thread?.quitSafely()
+                  super.onDestroy()
+              }
+          }
+          EOF
+
+          cat > app/src/main/java/com/example/wizsync/Tracks.kt <<'EOF'
+          package com.example.wizsync
+
+          import android.content.Context
+          import android.os.SystemClock
+          import java.io.BufferedInputStream
+          import java.io.BufferedOutputStream
+          import java.io.DataInputStream
+          import java.io.DataOutputStream
+          import java.io.File
+          import java.io.FileInputStream
+          import java.io.FileOutputStream
+
+          /** One saved color track: 4 bytes (r, g, b, brightness) for every intervalMs of the video. */
+          class Track(
+              val id: String,
+              val name: String,
+              val intervalMs: Int,
+              val durationMs: Long,
+              val data: ByteArray
+          ) {
+              val count: Int get() = data.size / 4
+
+              /** Fills out[0..3] = r, g, b, brightness (0..255), blended between the two nearest samples. */
+              fun colorAt(posMs: Long, out: FloatArray) {
+                  if (count == 0) return
+                  val t = posMs.toDouble() / intervalMs
+                  val i0 = t.toInt().coerceIn(0, count - 1)
+                  val i1 = (i0 + 1).coerceAtMost(count - 1)
+                  val f = (t - i0).toFloat().coerceIn(0f, 1f)
+                  for (k in 0 until 4) {
+                      val a = data[i0 * 4 + k].toInt() and 0xFF
+                      val b = data[i1 * 4 + k].toInt() and 0xFF
+                      out[k] = a + (b - a) * f
+                  }
+              }
+          }
+
+          class TrackInfo(
+              val id: String,
+              val name: String,
+              val intervalMs: Int,
+              val durationMs: Long,
+              val sizeBytes: Long
+          )
+
+          /** Saved tracks live in the app's private storage on this device. */
+          object Tracks {
+              private const val MAGIC = 0x575A4331
+
+              private fun dir(ctx: Context): File {
+                  val d = File(ctx.filesDir, "tracks")
+                  d.mkdirs()
+                  return d
+              }
+
+              fun save(ctx: Context, name: String, intervalMs: Int, durationMs: Long, data: ByteArray): String {
+                  val id = System.currentTimeMillis().toString()
+                  DataOutputStream(BufferedOutputStream(FileOutputStream(File(dir(ctx), "$id.wzc")))).use { o ->
+                      o.writeInt(MAGIC)
+                      o.writeInt(intervalMs)
+                      o.writeLong(durationMs)
+                      o.writeInt(data.size / 4)
+                      o.writeUTF(name)
+                      o.write(data)
+                  }
+                  return id
+              }
+
+              fun list(ctx: Context): List<TrackInfo> {
+                  val files = dir(ctx).listFiles()?.filter { it.name.endsWith(".wzc") } ?: return emptyList()
+                  val out = ArrayList<TrackInfo>()
+                  for (f in files) {
+                      try {
+                          DataInputStream(BufferedInputStream(FileInputStream(f))).use { i ->
+                              if (i.readInt() == MAGIC) {
+                                  val interval = i.readInt()
+                                  val dur = i.readLong()
+                                  i.readInt()
+                                  val name = i.readUTF()
+                                  out.add(TrackInfo(f.name.removeSuffix(".wzc"), name, interval, dur, f.length()))
+                              }
+                          }
+                      } catch (e: Exception) {
+                      }
+                  }
+                  return out.sortedByDescending { it.id }
+              }
+
+              fun load(ctx: Context, id: String): Track? {
+                  return try {
+                      DataInputStream(BufferedInputStream(FileInputStream(File(dir(ctx), "$id.wzc")))).use { i ->
+                          if (i.readInt() != MAGIC) {
+                              null
+                          } else {
+                              val interval = i.readInt()
+                              val dur = i.readLong()
+                              val count = i.readInt()
+                              val name = i.readUTF()
+                              val data = ByteArray(count * 4)
+                              i.readFully(data)
+                              fillGaps(data)
+                              Track(id, name, interval, dur, data)
+                          }
+                      }
+                  } catch (e: Exception) {
+                      null
+                  }
+              }
+
+              fun delete(ctx: Context, id: String) {
+                  File(dir(ctx), "$id.wzc").delete()
+                  File(dir(ctx), "$id.cues").delete()
+              }
+
+              /** Effect cues are kept in a small text file next to the track: one "ms,kind,auto" line each. */
+              fun saveCues(ctx: Context, id: String, cues: List<Cue>) {
+                  val sb = StringBuilder()
+                  for (c in cues) {
+                      sb.append(c.ms).append(',').append(c.kind).append(',').append(if (c.auto) 1 else 0).append('\n')
+                  }
+                  try {
+                      File(dir(ctx), "$id.cues").writeText(sb.toString())
+                  } catch (e: Exception) {
+                  }
+              }
+
+              fun loadCues(ctx: Context, id: String): List<Cue> {
+                  val f = File(dir(ctx), "$id.cues")
+                  if (!f.exists()) return emptyList()
+                  val out = ArrayList<Cue>()
+                  try {
+                      for (line in f.readLines()) {
+                          val p = line.split(',')
+                          if (p.size >= 3) {
+                              val ms = p[0].toLongOrNull()
+                              val kind = p[1].toIntOrNull()
+                              if (ms != null && kind != null) out.add(Cue(ms, kind, p[2] == "1"))
+                          }
+                      }
+                  } catch (e: Exception) {
+                  }
+                  return out
+              }
+
+              private fun hasColor(d: ByteArray, i: Int): Boolean {
+                  val o = i * 4
+                  return d[o].toInt() != 0 || d[o + 1].toInt() != 0 || d[o + 2].toInt() != 0
+              }
+
+              private fun copyColor(d: ByteArray, from: Int, to: Int) {
+                  d[to * 4] = d[from * 4]
+                  d[to * 4 + 1] = d[from * 4 + 1]
+                  d[to * 4 + 2] = d[from * 4 + 2]
+              }
+
+              /** Dark frames have no color; they keep the last real color so the light doesn't jump. */
+              private fun fillGaps(d: ByteArray) {
+                  val n = d.size / 4
+                  var first = -1
+                  for (i in 0 until n) {
+                      if (hasColor(d, i)) {
+                          first = i
+                          break
+                      }
+                  }
+                  if (first < 0) return
+                  for (i in 0 until first) copyColor(d, first, i)
+                  var last = first
+                  for (i in first until n) {
+                      if (hasColor(d, i)) {
+                          last = i
+                      } else {
+                          copyColor(d, last, i)
+                      }
+                  }
+              }
+          }
+
+          /** The "movie lights" clock. The app screen and the play service both use this. */
+          object Player {
+              @Volatile var track: Track? = null
+              @Volatile var playing = false
+              @Volatile var cues: List<Cue> = emptyList()
+              @Volatile var cueVersion = 0
+              private var baseMs = 0L
+              private var baseWall = 0L
+
+              private fun now(): Long = SystemClock.elapsedRealtime()
+              private fun dur(): Long = track?.durationMs ?: 0L
+
+              @Synchronized
+              fun position(): Long {
+                  val p = if (playing) baseMs + (now() - baseWall) else baseMs
+                  return p.coerceIn(0L, dur())
+              }
+
+              @Synchronized
+              fun seek(ms: Long) {
+                  baseMs = ms.coerceIn(0L, dur())
+                  baseWall = now()
+              }
+
+              @Synchronized
+              fun nudge(deltaMs: Long) {
+                  seek(position() + deltaMs)
+              }
+
+              @Synchronized
+              fun play() {
+                  if (baseMs >= dur()) baseMs = 0L
+                  baseWall = now()
+                  playing = true
+              }
+
+              @Synchronized
+              fun pause() {
+                  baseMs = position()
+                  playing = false
+              }
+
+              @Synchronized
+              fun load(t: Track) {
+                  track = t
+                  baseMs = 0L
+                  baseWall = now()
+                  playing = false
+              }
+
+              @Synchronized
+              fun clear() {
+                  track = null
+                  playing = false
+                  baseMs = 0L
+                  cues = emptyList()
+                  cueVersion++
+              }
+          }
+
+          /** State of the video analysis job, shared between the service and the screen. */
+          object Jobs {
+              @Volatile var running = false
+              @Volatile var cancel = false
+              @Volatile var progress = 0f
+              @Volatile var title = ""
+              @Volatile var startedAt = 0L
+              @Volatile var message = ""
+              @Volatile var libraryVersion = 0
+          }
+          EOF
+
+          cat > app/src/main/java/com/example/wizsync/Ui.kt <<'EOF'
+          package com.example.wizsync
+
+          import android.content.Context
+          import android.graphics.Color
+          import android.graphics.Typeface
+          import android.graphics.drawable.GradientDrawable
+          import android.view.View
+          import android.view.ViewGroup
+          import android.widget.LinearLayout
+          import android.widget.TextView
+          import com.google.android.material.button.MaterialButton
+          import com.google.android.material.card.MaterialCardView
+          import com.google.android.material.slider.Slider
+
+          object Pal {
+              val bg = Color.parseColor("#0E1020")
+              val card = Color.parseColor("#171B30")
+              val tile = Color.parseColor("#20254A")
+              val stroke = Color.parseColor("#2A3057")
+              val text = Color.parseColor("#F2F3FA")
+              val sub = Color.parseColor("#9AA0C3")
+              val accent = Color.parseColor("#FF8A3D")
+              val accent2 = Color.parseColor("#7C5CFF")
+          }
+
+          fun Context.dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
+
+          fun fmtDur(ms: Long): String {
+              val s = ms / 1000
+              val h = s / 3600
+              val m = (s % 3600) / 60
+              val sec = s % 60
+              return if (h > 0) String.format("%d:%02d:%02d", h, m, sec) else String.format("%d:%02d", m, sec)
+          }
+
+          fun fmtMs(ms: Long): String = fmtDur(ms) + "." + ((ms % 1000) / 100)
+
+          fun Context.label(text: String, size: Float, color: Int = Pal.text, bold: Boolean = false): TextView {
+              val t = TextView(this)
+              t.text = text
+              t.textSize = size
+              t.setTextColor(color)
+              if (bold) t.setTypeface(t.typeface, Typeface.BOLD)
+              return t
+          }
+
+          class CardBox(val card: MaterialCardView, val body: LinearLayout)
+
+          /** A rounded dark card with a title (and optional explanation) at the top. */
+          fun Context.card(title: String, subtitle: String? = null): CardBox {
+              val body = LinearLayout(this)
+              body.orientation = LinearLayout.VERTICAL
+              body.setPadding(dp(20), dp(18), dp(20), dp(18))
+
+              val c = MaterialCardView(this)
+              c.setRadius(dp(22).toFloat())
+              c.setCardBackgroundColor(Pal.card)
+              c.setCardElevation(0f)
+              c.setStrokeColor(Pal.stroke)
+              c.setStrokeWidth(dp(1))
+              val lp = LinearLayout.LayoutParams(
+                  ViewGroup.LayoutParams.MATCH_PARENT,
+                  ViewGroup.LayoutParams.WRAP_CONTENT
+              )
+              lp.bottomMargin = dp(14)
+              c.layoutParams = lp
+              c.addView(body)
+
+              body.addView(label(title, 19f, Pal.text, true))
+              if (subtitle != null) {
+                  val s = label(subtitle, 13f, Pal.sub)
+                  s.setPadding(0, dp(4), 0, dp(10))
+                  body.addView(s)
+              }
+              return CardBox(c, body)
+          }
+
+          /** A smaller rounded block inside a card (one bulb, one saved track). */
+          fun Context.tile(): LinearLayout {
+              val t = LinearLayout(this)
+              t.orientation = LinearLayout.VERTICAL
+              t.setPadding(dp(16), dp(12), dp(16), dp(12))
+              val bg = GradientDrawable()
+              bg.setColor(Pal.tile)
+              bg.cornerRadius = dp(16).toFloat()
+              t.background = bg
+              val lp = LinearLayout.LayoutParams(
+                  ViewGroup.LayoutParams.MATCH_PARENT,
+                  ViewGroup.LayoutParams.WRAP_CONTENT
+              )
+              lp.topMargin = dp(10)
+              t.layoutParams = lp
+              return t
+          }
+
+          fun Context.btn(text: String, primary: Boolean = true, onClick: () -> Unit): MaterialButton {
+              val b = if (primary) {
+                  MaterialButton(this)
+              } else {
+                  MaterialButton(this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle)
+              }
+              b.text = text
+              b.setCornerRadius(dp(14))
+              b.setOnClickListener { onClick() }
+              return b
+          }
+
+          fun Context.space(h: Int): View {
+              val v = View(this)
+              v.layoutParams = LinearLayout.LayoutParams(1, dp(h))
+              return v
+          }
+
+          /** Puts the given views side by side with equal widths. */
+          fun Context.row(vararg views: View): LinearLayout {
+              val r = LinearLayout(this)
+              r.orientation = LinearLayout.HORIZONTAL
+              for ((i, v) in views.withIndex()) {
+                  val lp = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                  if (i > 0) lp.marginStart = dp(8)
+                  r.addView(v, lp)
+              }
+              return r
+          }
+
+          fun Context.page(vararg views: View): LinearLayout {
+              val p = LinearLayout(this)
+              p.orientation = LinearLayout.VERTICAL
+              for (v in views) p.addView(v)
+              return p
+          }
+
+          /** A titled slider with its current value on the right. Whole numbers only. */
+          fun Context.sliderRow(
+              title: String,
+              from: Int,
+              to: Int,
+              initial: Int,
+              fmt: (Int) -> String,
+              onChange: (Int) -> Unit
+          ): LinearLayout {
+              val head = label(title, 15f, Pal.text)
+              val valueLabel = label(fmt(initial), 15f, Pal.accent, true)
+
+              val top = LinearLayout(this)
+              top.orientation = LinearLayout.HORIZONTAL
+              top.addView(head, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+              top.addView(valueLabel)
+
+              val slider = Slider(this)
+              slider.valueFrom = from.toFloat()
+              slider.valueTo = to.toFloat()
+              slider.stepSize = 1f
+              slider.value = initial.coerceIn(from, to).toFloat()
+              slider.addOnChangeListener { _, v, fromUser ->
+                  valueLabel.text = fmt(v.toInt())
+                  if (fromUser) onChange(v.toInt())
+              }
+
+              val box = LinearLayout(this)
+              box.orientation = LinearLayout.VERTICAL
+              box.setPadding(0, dp(8), 0, dp(2))
+              box.addView(top)
+              box.addView(slider)
+              return box
+          }
+          EOF
+
+          cat > app/src/main/java/com/example/wizsync/Wiz.kt <<'EOF'
+          package com.example.wizsync
+
+          import android.content.Context
+          import android.os.SystemClock
+          import org.json.JSONObject
+          import java.net.DatagramPacket
+          import java.net.DatagramSocket
+          import java.net.InetAddress
+          import java.net.SocketTimeoutException
+
+          data class Bulb(
+              val ip: String,
+              val mac: String,
+              val model: String,
+              val fw: String,
+              val on: Boolean?,
+              val rssi: Int?
+          ) {
+              // Stable id used to remember which bulbs are switched off for sync.
+              val key: String get() = mac.ifEmpty { ip }
+          }
+
+          object Wiz {
+              const val PORT = 38899
+
+              @Volatile
+              private var cache: List<Bulb> = emptyList()
+
+              @Volatile
+              private var cacheAt = 0L
+
+              /** Bulbs found recently (so services can start instantly), or null if the list is old or empty. */
+              fun known(maxAgeMs: Long): List<Bulb>? {
+                  val c = cache
+                  return if (c.isNotEmpty() && SystemClock.elapsedRealtime() - cacheAt < maxAgeMs) c else null
+              }
+
+              // If auto-discovery misses a bulb, add its IP here, e.g. listOf("192.168.1.50", "192.168.1.51")
+              val manualIps = listOf<String>()
+
+              /** Finds every WiZ bulb on the Wi-Fi and asks each one for its details. Blocks for a few seconds. */
+              fun discover(waitMs: Long = 2500): List<Bulb> {
+                  val ips = linkedSetOf<String>()
+                  val s = DatagramSocket()
+                  try {
+                      s.broadcast = true
+                      s.soTimeout = 400
+                      val msg =
+                          """{"method":"registration","params":{"phoneMac":"AAAAAAAAAAAA","register":false,"phoneIp":"1.2.3.4","id":"1"}}"""
+                              .toByteArray()
+                      try {
+                          val bc = InetAddress.getByName("255.255.255.255")
+                          repeat(3) { s.send(DatagramPacket(msg, msg.size, bc, PORT)) }
+                      } catch (e: Exception) {
+                      }
+                      val end = SystemClock.uptimeMillis() + waitMs
+                      val buf = ByteArray(2048)
+                      while (SystemClock.uptimeMillis() < end) {
+                          try {
+                              val p = DatagramPacket(buf, buf.size)
+                              s.receive(p)
+                              val ip = p.address.hostAddress
+                              if (ip != null) ips.add(ip)
+                          } catch (e: SocketTimeoutException) {
+                          } catch (e: Exception) {
+                              break
+                          }
+                      }
+                  } catch (e: Exception) {
+                  } finally {
+                      s.close()
+                  }
+                  ips.addAll(manualIps)
+                  val result = ips.map { details(it) }
+                      .sortedBy { it.ip.substringAfterLast('.').toIntOrNull() ?: 0 }
+                  cache = result
+                  cacheAt = SystemClock.elapsedRealtime()
+                  return result
+              }
+
+              private fun details(ip: String): Bulb {
+                  val cfg = ask(ip, "getSystemConfig")
+                  val pilot = ask(ip, "getPilot")
+                  val mac = cfg?.optString("mac").orEmpty()
+                      .ifEmpty { pilot?.optString("mac").orEmpty() }
+                      .lowercase()
+                  return Bulb(
+                      ip = ip,
+                      mac = mac,
+                      model = cfg?.optString("moduleName").orEmpty(),
+                      fw = cfg?.optString("fwVersion").orEmpty(),
+                      on = if (pilot != null && pilot.has("state")) pilot.optBoolean("state") else null,
+                      rssi = if (pilot != null && pilot.has("rssi")) pilot.optInt("rssi") else null
+                  )
+              }
+
+              private fun ask(ip: String, method: String): JSONObject? {
+                  val s = DatagramSocket()
+                  try {
+                      s.soTimeout = 600
+                      val addr = InetAddress.getByName(ip)
+                      val msg = """{"method":"$method","params":{}}""".toByteArray()
+                      val buf = ByteArray(2048)
+                      for (attempt in 1..2) {
+                          s.send(DatagramPacket(msg, msg.size, addr, PORT))
+                          try {
+                              val p = DatagramPacket(buf, buf.size)
+                              s.receive(p)
+                              return JSONObject(String(p.data, 0, p.length)).optJSONObject("result")
+                          } catch (e: SocketTimeoutException) {
+                          }
+                      }
+                  } catch (e: Exception) {
+                  } finally {
+                      s.close()
+                  }
+                  return null
+              }
+
+              /** Flashes one bulb so you can tell which physical bulb it is. endOn = state to leave it in. */
+              fun blink(ip: String, endOn: Boolean) {
+                  val s = DatagramSocket()
+                  try {
+                      val addr = InetAddress.getByName(ip)
+                      val first = !endOn
+                      repeat(3) {
+                          for (state in listOf(first, !first)) {
+                              val m = """{"method":"setPilot","params":{"state":$state}}""".toByteArray()
+                              s.send(DatagramPacket(m, m.size, addr, PORT))
+                              Thread.sleep(350)
+                          }
+                      }
+                  } catch (e: Exception) {
+                  } finally {
+                      s.close()
+                  }
+              }
+
+              // ---- which bulbs are switched off for sync (saved on the device) ----
+
+              fun disabled(ctx: Context): Set<String> =
+                  ctx.getSharedPreferences("wiz", Context.MODE_PRIVATE).getStringSet("off", null) ?: emptySet()
+
+              fun setEnabled(ctx: Context, key: String, enabled: Boolean) {
+                  val set = HashSet(disabled(ctx))
+                  if (enabled) set.remove(key) else set.add(key)
+                  ctx.getSharedPreferences("wiz", Context.MODE_PRIVATE).edit().putStringSet("off", set).apply()
+              }
+          }
+          EOF
+
+          cat > app/src/main/res/drawable/banner.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+              <item>
+                  <shape android:shape="rectangle">
+                      <gradient android:startColor="#7C5CFF" android:endColor="#FF8A3D" android:angle="315" />
+                  </shape>
+              </item>
+              <item android:width="84dp" android:height="84dp" android:gravity="center">
+                  <shape android:shape="oval">
+                      <solid android:color="#55FFFFFF" />
+                  </shape>
+              </item>
+              <item android:width="48dp" android:height="48dp" android:gravity="center">
+                  <shape android:shape="oval">
+                      <solid android:color="#FFFFFF" />
+                  </shape>
+              </item>
+          </layer-list>
+          EOF
+
+          cat > app/src/main/res/drawable/ic_bg.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
+              <gradient android:startColor="#7C5CFF" android:endColor="#FF8A3D" android:angle="315" />
+          </shape>
+          EOF
+
+          cat > app/src/main/res/drawable/ic_fg.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+              <item android:width="62dp" android:height="62dp" android:gravity="center">
+                  <shape android:shape="oval">
+                      <solid android:color="#55FFFFFF" />
+                  </shape>
+              </item>
+              <item android:width="36dp" android:height="36dp" android:gravity="center">
+                  <shape android:shape="oval">
+                      <solid android:color="#FFFFFF" />
+                  </shape>
+              </item>
+          </layer-list>
+          EOF
+
+          cat > app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+              <background android:drawable="@drawable/ic_bg" />
+              <foreground android:drawable="@drawable/ic_fg" />
+          </adaptive-icon>
+          EOF
+
+          cat > app/src/main/res/values/themes.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <style name="Theme.WizSync" parent="Theme.Material3.Dark.NoActionBar">
+                  <item name="colorPrimary">#FF8A3D</item>
+                  <item name="colorOnPrimary">#1B1100</item>
+                  <item name="colorSecondary">#7C5CFF</item>
+                  <item name="colorSurface">#171B30</item>
+                  <item name="colorSurfaceVariant">#20254A</item>
+                  <item name="colorOutline">#3A4066</item>
+                  <item name="android:windowBackground">#0E1020</item>
+                  <item name="android:statusBarColor">#0E1020</item>
+                  <item name="android:navigationBarColor">#0E1020</item>
+              </style>
+          </resources>
+          EOF
+
+      - name: Build APK
+        run: gradle assembleDebug --no-daemon
+
+      - name: Publish APK as a release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          cp app/build/outputs/apk/debug/app-debug.apk wiz-sync.apk
+          gh release delete apk --yes --cleanup-tag || true
+          gh release create apk wiz-sync.apk --target "$GITHUB_SHA" --title "WiZ Sync" --notes "Debug build of the WiZ screen-sync app" --latest
